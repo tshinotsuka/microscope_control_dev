@@ -1,169 +1,188 @@
 # Frame queue overflow / "frame processing too slow" — 原因究明と対策
 
 ```
-last_updated: 2026-07-09
-status:       根本原因ほぼ確定（display = MATLAB main-thread per-frame 処理律速）。
-              次回 rig で (a) 恒久ノブ特定 (b) 定量 (c) resonant 可否 を詰める。
-related:      status.md / in_vivo_migration_runsheet.md / sync_architecture.md
-scope:        なぜ余裕あるPCで低負荷でも警告/overflow が出るか、の理屈と対処。
+last_updated: 2026-07-13
+status:       RESOLVED（実機で 4ch / 16.7Hz / 20000frame クリーン完走）。
+              解＝viewport は残す ＋ live histogram を別ウィンドウに分離。
+              ※ 07-09 版の結論（channelDisplay=[] で解決）は誤り。本版で全面訂正。
+related:      status.md / in_vivo_migration_runsheet.md / NEXT_SESSION_kickoff.md
+scope:        「推奨スペックPCなのに低負荷で警告/overflow」の機序と、実機で確定した運用解。
 ```
 
 ---
 
 ## 0. 結論（先に）
 
-**`Frame processing may be too slow to keep up with acquisition` と `Frame queue overflow`
-は、disk 帯域でも CPU/RAM でもなく、MATLAB シングルスレッドの per-frame 処理レートが
-律速。主犯は live display の描画。取得中に display を切る/間引くのが解。**
+**真因＝MATLAB main-thread の per-frame 処理が frame period に間に合わないこと。**
+コストの主体は **(a) live histogram の per-frame 更新** と **(b) 表示 ch 数ぶんの描画**。
+disk・データ帯域・CPU/RAM は無関係（**2.2 MB/s で溢れる**＝帯域の問題ではない）。
 
-- 実証済: 取得中 `hSI.hChannels.channelDisplay = []`（描画 off・`channelSave` は不変で
-  4ch 記録維持）で **overflow は消滅**（警告のみ残・frame 喪失なし）。
-- resonant は「速いから無理」ではない。天井は scan 速度でなく MATLAB per-frame 処理。
-  描画を切れば/間引けば resonant の frame 頻度でも通せる見込み。
+### 確定した運用解（実機 PASS・2026-07-13）
+
+| 項目 | 設定 |
+|---|---|
+| ch | **save 4ch・display 4ch**（両者は連動し分離不可・§2.2） |
+| frame rate | **16.7 Hz** |
+| 長さ | **20000 frame** |
+| viewport | **残す**（消すな＝§2.3 の罠） |
+| live histogram | **別ウィンドウに分離**（← 決め手） |
+| grab 中 | **window に触らない・設定を変えない** |
+
+→ **クリーン完走。** 警告（`Frame processing may be too slow`）は出るが
+**overflow なし＝frame 喪失なし**（警告と overflow は別物）。
+
+### 実測の対比
+
+| 条件 | 結果 |
+|---|---|
+| 4ch・histogram 分離なし | **12000 frame で overflow** |
+| 4ch・**histogram 別ウィンドウ** | **20000 frame 完走** ✅ |
+| 1ch（save も display も 1） | 20000 完走（ただし記録 1ch＝本番要件を満たさない） |
+| viewport を消す | **数 frame で overflow**（毎フレーム例外・§2.3） |
 
 ---
 
-## 1. なぜ余裕あるPCで低負荷でも出るのか（機序）
+## 1. 機序：なぜ「余裕あるPC」で「低負荷」でも出るのか
 
-### 1.1 frame queue は 2 段構造
-ScanImage の acquisition は frame queue が二段（ソース: `@Acquisition`）:
-- **frame logger queue** — disk 書き込み用。C++/mex 側。NVMe なら GB/s 級で余裕。
-- **matlab frame queue** — MATLAB で処理する用。上限 `FRAME_QUEUE_MATLAB_SIZE_LIMIT_MB = 250`。
+### 1.1 律速は帯域でなく per-frame の MATLAB 処理レート
+ScanImage の frame queue は **logger 側（disk 書き込み・C++/mex）** と **MATLAB 処理側**に分かれ、
+本警告は **MATLAB 側**が捌けていないときに出る。MATLAB は **シングルスレッド**で、
+frame ごとに順番に処理する。
 
-`Frame processing may be too slow` は **matlab frame queue 側**が捌けていない警告。
-disk（logger queue）ではない。
-
-### 1.2 MATLAB はシングルスレッド
-MATLAB main thread が、frame ごとに順番に:
-- **display 描画**（scene graph 更新・contrast・histogram） ← 最重量
-- averaging / ROI 処理 / queue 管理
-- （frameAcquired User Function があればそれも。本系は空＝無害）
-
-を実行。frame period（13.29Hz なら **75 ms**）以内に終わらないと queue に溜まる。
-溜まりかけ = 警告、250 MB 超 = overflow。
+16.7 Hz なら **1 frame = 約 60 ms**。この中で per-frame 処理が終わらなければ queue に溜まり、
+溜まりかけ＝**警告**、溢れ＝**overflow**。
 
 **→ 律速は「MB/s」ではなく「秒あたり何 frame を MATLAB 関数で捌けるか」。**
-だから 1.7 MB/s（128²×4ch×2byte×13.29Hz）という disk には無意味な低負荷でも、
-per-frame の MATLAB 処理が重ければ天井に当たる。PC の生スペックは効かない
-（シングルスレッドの壁）。
+128²×4ch×2byte×16.7Hz ≒ **2.2 MB/s** は NVMe には無意味な低負荷。だから
+**PC の生スペック（CPU コア数・RAM・NVMe）を上げても天井は上がらない**（シングルスレッドの壁）。
+公式 PC 要件（logging drive >300 MB/s）は **logger 側**の話で、本件とはレイヤが違う。
 
-### 1.3 「window を触ると落ちる」が動かぬ証拠
-UI イベント（マウス/ドラッグ/リサイズ）も同じ main thread event queue に載る。
-触ると frame drain が割り込まれて stall → overflow。これは描画/UI が main thread を
-食っている直接証拠。`SceneTree: Could not find node in replaceChild` 大量発生も、
-描画エンジンが per-frame に追われて破綻している症状。
+### 1.2 per-frame チェーン（実機のスタックトレースで確認）
+```
+frameAcquired
+ → RggScan.frameAcquiredFcn
+   → SI.zzzFrameAcquiredFcn
+     → DataManager.stripeAcquired
+        → notify('HistogramDataUpdated') → HistogramsGui.updateHistograms   ← (a) histogram
+        → display 更新（scene graph / SceneTree）                            ← (b) 描画・ch 数に比例
+```
+**(a) と (b) が per-frame コストの主体。** どちらも GUI 側の処理で、ch 数に応じて重くなる。
+`frameAcquired` User Function は空（設計どおり）＝無害。
 
-### 1.4 公式の裏付け
-- Changelog: 「Optimize frame acquired callbacks to eliminate **display and processing
-  lag**」= Vidrio 自身が「display が frame 処理を遅らせる」ことを認識し最適化を入れている。
-  → 本系で観測した「描画が主犯」は公式認識と一致。
-- これは **バグでなく MATLAB の構造的制約**なので、公式 doc に「トラブル」として単独項では
-  載らない。代わりに回避策が設計として散在（下記 §3）。
+### 1.3 公式の裏付け
+Changelog に「Optimize frame acquired callbacks to eliminate **display and processing lag**」
+＝Vidrio 自身が「display 系が frame 処理を遅らせる」と認識して最適化を入れている。
+**バグではなく MATLAB の構造的制約**なので、公式 doc に単独のトラブル項としては載らない。
+他ラボも「出ない」のではなく、**display を軽くして運用している**のが実態。
 
 ---
 
-## 2. 切り分けの記録（何がシロで何がクロか）
+## 2. 実機で判明した仕様・罠（最重要）
+
+### 2.1 `channelDisplay` は console から set できない（GUI が唯一の経路）
+```matlab
+hSI.hChannels.channelDisplay = [];   % → 無視される（エラーも出ない）
+hSI.hChannels.channelDisplay = 1;    % → 無視される
+hSI.hChannels.channelDisplay         % → 1 2 3 4 のまま
+```
+**エラーを出さずに黙って捨てられる。** GUI（CHANNELS ウィンドウ）で操作したときのみ反映。
+→ **set したら必ず読み返して検証する。**
+
+> **07-09 版の「`channelDisplay=[] `で overflow 消滅」は、この読み返しを怠った誤結論。**
+> あの時点で描画は一切減っていなかった。以後、`ans` を確認せずに結論を出さない。
+
+### 2.2 `channelSave` と `channelDisplay` は連動する（分離不可）
+```matlab
+% GUI で display=1ch にした状態から
+hSI.hChannels.channelSave = [1 2 3 4];
+hSI.hChannels.channelSave      % 1 2 3 4
+hSI.hChannels.channelDisplay   % 1 2 3 4  ← 1 のはずが引きずられて 4ch に戻る
+```
+**「save 4ch × display 1ch」は作れない**（GUI でも property でも）。
+→ 「記録は 4ch のまま描画だけ減らす」という逃げ道は**存在しない**。
+→ だから **histogram 側を削る**のが唯一の実効策になった。
+
+### 2.3 【罠】viewport を消してはいけない
+viewport（Channel Display 窓）を消すと `HistogramsGui.updateHistograms` が
+```
+zMask = obj.hSIGui.hSelectedViewport.currentZ == hRoiData.zs;
+→ 入力引数が不足しています（hSelectedViewport が空）
+```
+で **frame ごとに例外を投げる**。MATLAB の例外処理は極めて重く、
+**per-frame 例外 × 16.7 Hz → frame drain 崩壊 → 即 overflow**。
+
+**「負荷を減らそうとして viewport を消す」は逆効果。**
+過去の矛盾（「ch を 4→1 に減らしたら数枚で止まった」）はこれが原因＝負荷を減らしたのではなく
+**毎フレーム例外を撒いていた**。
+**viewport は正常に存在させたまま、histogram を別ウィンドウにする**のが正しい。
+
+### 2.4 既に最適化済み＝これ以上削れないもの
+| property | 値 | 備考 |
+|---|---|---|
+| `bidirectional` | **true** | 既に双方向（galvo 側レバー使用済み） |
+| `pixelBinFactor` | **8** | 既に高め |
+| `recordScannerFeedback` | **false** | raster では OFF（正しい） |
+| `logFramesPerFile` | **Inf** | per-frame の file open/close なし（正しい） |
+| `stripingEnable` | **false** | striping は既に無効 |
+| `renderer` | `'auto'` | 未検証（余地はあるかも） |
+
+→ **galvo 側・logging 側に削り代はほぼ無い。天井を決めているのは GUI の per-frame 処理。**
+
+---
+
+## 3. 切り分けの記録（対照で棄却した容疑）
 
 | 容疑 | 判定 | 根拠 |
 |---|---|---|
-| disk speed | **シロ** | logging path D: = WD Blue SN5100（NVMe/SSD）。C: も SN850X(NVMe)。1.7MB/s で溢れるので帯域無関係。 |
-| injector (DoTask arm) | **シロ** | arm を外しても再現。N/cycle/buffer サイズは無関係。 |
+| disk speed | **シロ** | D: = WD Blue SN5100（NVMe）、C: = SN850X（NVMe）。2.2 MB/s で溢れる＝帯域無関係。 |
+| tif/h5 同一ディレクトリ | **シロ** | 対照で否定（一度クロと誤認 → 撤回）。 |
+| injector（DoTask arm） | **シロ** | arm を外しても再現。N/cycle/buffer サイズ無関係。 |
 | syncControlPanel timer | **シロ** | panel を閉じても再現。 |
-| Data Recorder Time Plot | **シロ** | 非表示（View 押さず）でも再現。 |
-| tif/h5 同一ディレクトリ | **シロ** | 別フォルダ/同一フォルダで結果が変わらない（当初クロと誤認 → 対照で否定）。 |
-| データ量（pixel/bin/ch） | **副次** | pixel/bin より **frame 頻度**が支配。bin↑/scan↓（=頻度↓）で消える。 |
-| **live display 描画** | **クロ（主犯）** | `channelDisplay=[]` で overflow 消滅。window 接触で誘発。SceneTree エラー随伴。公式 changelog と一致。 |
-
-※ overflow は消えても **警告は残る**（描画 off でも 13.29Hz で per-frame 処理が際）。
-= 天井が低め。描画は最大要因だが唯一ではなく、per-frame 処理全体が縁にある。
+| Data Recorder Time Plot | **シロ** | 非表示でも再現。 |
+| データ量（pixel/bin） | **副次** | 帯域でなく per-frame 処理時間として効く。 |
+| **live histogram の per-frame 更新** | **クロ（主因）** | 別ウィンドウ化で 12000 → 20000 完走。 |
+| **表示 ch 数ぶんの描画** | **クロ（主因）** | 1ch なら余裕・4ch で天井際。 |
+| **viewport を消す** | **禁じ手** | 毎フレーム例外 → 即 overflow（§2.3）。 |
 
 ---
 
-## 3. 対策（効果順・他ラボ標準と同じ）
+## 4. 運用 SOP（preflight に入れる）
 
-### 3.1 取得中 display を切る（実証済・最優先）
+1. **SI 再起動直後に UF を投入**（永続化されない・§5）。
+2. **viewport は残す**（消さない）。
+3. **live histogram を別ウィンドウに分離する**。
+4. **grab 中は window に触らない・設定を変えない**（UI イベントが main thread に割り込む）。
+5. property を変えたら **必ず読み返して検証**（`channelDisplay` は黙って無視される）。
+6. **警告と overflow を区別する**
+   - `Frame processing may be too slow` のみ → **frame 喪失なし・続行可**
+   - `Frame queue overflow` → **frame を失っている・そのデータは破棄**
+
+---
+
+## 5. User Function は永続化されない（重要・別件）
+
+`hSI.hUserFunctions.userFunctionsCfg` は **SI 再起動のたびに消える**（永続化しない方針）。
+消えた状態で grab すると **injector が自動 arm されず、警告もなく撃たれないまま撮り切る**
+（過去に実際に発生）。**毎起動で投入し、必ず検証する。**
+
 ```matlab
-hSI.hChannels.channelDisplay = [];     % 描画 off（save は channelSave で維持）
-% 戻す: hSI.hChannels.channelDisplay = 1;  % 1ch だけ表示
+hSI.hUserFunctions.userFunctionsCfg = struct( ...
+  'EventName',   {'acqModeStart','acqAbort','acqDone'}, ...
+  'UserFcnName', {'syncArmStart','syncDisarm','syncDisarm'}, ...
+  'Arguments',   {{},{},{}}, ...
+  'Enable',      {true,true,true});
+struct2table(hSI.hUserFunctions.userFunctionsCfg)   % 3件・Enable=true を目視確認
 ```
-本番が「撮って後で解析」なら live 画像は不要。overflow が確実に消える。
-
-### 3.2 表示 ch を 1 枚に（live を見たい折衷）
-`channelDisplay = 1` で描画 1 枚（4→1 で描画負荷 1/4）。overflow せず警告も減るか要確認。
-
-### 3.3 display 間引きノブ（次回 rig で名称特定）
-SI4 には `frameAcqFcnDecimationFactor`（N frame に 1 回だけ MATLAB 処理）が存在。
-SI2026 では `hSI.hDisplay` に無い（`properties(hSI.hDisplay)` で不在確認済）。
-→ **移動/改名先を次回特定**。探索候補:
-```matlab
-properties(hSI)                 % 直下
-properties(hSI.hScan2D)         % scan2d 側
-% grep 候補名: *Decimation* / *FrameBatch* / *displayRate* / stripingMaxRate
-```
-`hSI.hDisplay.renderer` の値も確認（SceneTree エラーが renderer 由来か。軽い renderer に
-できれば描画コスト減）。
-
-### 3.4 FOCUS/GRAB の使い分け
-FOCUS は saving/triggering/volume/MROI を無効化する軽量モード（公式）。探索は FOCUS、
-本番 GRAB では最小表示。
-
-### 3.5 save ch を最小化
-radial front に不要な PMT ch があれば `channelSave` から外す。per-frame 書き込み減。
 
 ---
 
-## 4. 次回 rig 診断プラン（定量 + 恒久ノブ + resonant）
+## 6. 残件（次回以降）
 
-### G-A: 天井の定量（frame 頻度 vs データ量の確定）
-1. `channelDisplay=[]`（描画 off）で **13.29Hz×128²×4ch を完走させる**
-   → 完走すれば「描画 off で実用可」を確定（警告は許容・frame 喪失なしを確認）。
-2. **256×256×4ch を frame rate 13.29Hz 固定**（pixel 4倍・頻度同じ）で描画 off:
-   - 落ちない → **frame 頻度が天井**（データ量無関係）を確定。
-   - 悪化 → データ量も効く。
-3. 描画 **on** に戻し、frame rate を段階的に上げ、**警告が出始める Hz** を記録（描画 on の天井）。
-   同じことを描画 **off** でも測り、**描画 on/off で天井 Hz がどれだけ上がるか**を数値化。
-
-→ 「描画 off で何 Hz まで行けるか」が出れば、resonant / 高速 raster の可否が定量で言える。
-
-### G-B: 恒久間引きノブの特定（§3.3）
-`properties(hSI)` / `properties(hSI.hScan2D)` から decimation/batch/displayRate 系を探す。
-見つかれば「描画は残しつつ N 分の 1 に間引いて overflow 回避」が可能 = live を見ながら撮れる。
-
-### G-C: resonant 可否テスト
-描画 off 前提で resonant を選択し、狙いの frame 頻度で overflow せず回るか。
-- 512 line 相当（~15-30Hz）: galvo と同水準の頻度 → 通る見込み。
-- 高 fps（低 line 数）: 頻度が上がる → 描画 off + save ch 最小化が要る可能性。
-- resonant は striping display（`stripingMaxRate`）で表示自体が間引かれる利点あり。
-
-### G-D: User Function ロード確認（別件・要注意）
-本日 `hSI.hUserFunctions.userFunctionsCfg` が **acqModeArmed 空 1 件のみ**だった。
-`user_function_ts_20260608.json`（acqModeStart→syncArmStart / acqAbort・acqDone→syncDisarm
-の 3 件）と**不一致**。injector が UF 自動 arm でなく GUI 手動 arm で回っていた可能性。
-→ 次回 preflight で UF セットが json どおりロードされているか確認（runsheet G3 と整合）。
-
----
-
-## 5. status.md / runsheet 追記案
-
-### status.md「既知の注意」
-> **frame queue overflow = live display の MATLAB main-thread per-frame 処理律速
-> （2026-07-09 特定）**: frame queue は 2 段（logger=disk/GB級・matlab=250MB上限）。
-> 警告/overflow は **matlab 側**＝MATLAB シングルスレッドの per-frame 処理（主に描画）が
-> frame period 内に終わらないため。**PC 生スペック無関係**（シングルスレッドの壁）。
-> **対策=取得中 `hSI.hChannels.channelDisplay=[]`（描画 off・save 維持）**で overflow 消滅
-> （警告は残るが frame 喪失なし）。window 操作で誘発・`SceneTree...replaceChild` 随伴。
-> 対照棄却: disk(C/D とも NVMe)/injector/panel timer/Time Plot/同一フォルダ/データ量。
-> 公式 changelog「frame acquired callback 最適化で display lag 解消」と一致。
-> resonant は不可ではない（天井は scan 速度でなく per-frame 処理）。
-
-### 改訂履歴
-> | 2026-07-09 | **frame queue overflow 根因＝MATLAB main-thread per-frame 処理律速（主犯 display 描画）を特定**。`channelDisplay=[]` で overflow 消滅。2 段 queue 構造（matlab 250MB 上限）をソースで確認。disk/injector/panel/TimePlot/同一フォルダ/データ量は対照で棄却。別件: userFunctionsCfg が実機で acqModeArmed 空 1 件のみ（json 3 件と不一致）＝次回 UF ロード要確認。 |
-
-### runsheet（preflight に新項）
-> - [ ] **取得中 `hSI.hChannels.channelDisplay = []`**（描画 off）。live display 有効だと
->       MATLAB per-frame 処理が律速して frame queue overflow（2026-07-09）。save は
->       `channelSave` で 4ch 維持。live 確認は FOCUS/idle 時のみ。
-> - [ ] （resonant/高fps 時）save ch を最小化・描画 off を徹底。
-
-### runsheet abort 表
-> | frame queue overflow / frame processing too slow | live display の MATLAB per-frame 処理律速 | `channelDisplay=[]`（描画 off）・window 非接触・save ch 最小化 |
+- **警告そのものの解消**（現状 overflow はしないが天井際＝余裕ゼロ）
+  - `renderer` を `'auto'` から軽いものへ変えられるか
+  - histogram を**完全に閉じる**手段の有無（現状「別ウィンドウ化」が到達点）
+  - **MROI** で per-frame の pixel 数を削る（radial front なら血管周囲のみ＝科学的にも合理的・最有望）
+- **天井の定量**: 現設定（4ch・histogram 分離）で **何 Hz まで完走するか**。16.7 Hz は PASS、20/25 Hz は未測。
+- **resonant 可否**: 天井は scan 速度でなく per-frame 処理なので「resonant だから不可」とは言えない。
+  ただし **未検証**（resonant の frame 頻度で per-frame 処理が間に合うかは実測が要る）。
+- **`channelSave`/`channelDisplay` の連動を外す方法**があるか（あれば描画だけ削れて大幅に楽になる）。
