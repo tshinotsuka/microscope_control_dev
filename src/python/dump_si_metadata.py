@@ -131,7 +131,7 @@ CHECKS = [
     ("linesPerFrame",      ["SI.hRoiManager.linesPerFrame"],    ["linesperframe"], ""),
     ("pixelsPerLine",      ["SI.hRoiManager.pixelsPerLine",
                             "SI.hScan2D.pixelsPerLine"],         ["pixelsperline"], ""),
-    ("framesPerSlice",     ["SI.hStackManager.framesPerSlice"], ["framesperslice"],"expect Inf (Gate1)"),
+    ("framesPerSlice",     ["SI.hStackManager.framesPerSlice"], ["framesperslice"],"Inf=ALS sustained; finite=raster N frames"),
     ("scannerToRefTransform", ["SI.hScan2D.scannerToRefTransform"], ["toreftransform"], "ref-space registration"),
 ]
 
@@ -212,7 +212,8 @@ def main():
         disp = val
         extra = ""
         if label == "framesPerSlice":
-            extra = "  [Inf OK]" if is_inf(val) else "  [!! not Inf]"
+            # Inf = ALS sustained (Gate1); finite = raster N-frame grab. Both valid.
+            extra = "  [Inf: ALS sustained]" if is_inf(val) else "  [finite: raster N-frame]"
         tag = "" if how == "exact" else f"  [renamed->{key}]"
         print(f"  {label:<22} = {disp}{extra}{tag}")
         snapshot["checks"][label] = {"status": "OK", "key": key, "value": val,
@@ -255,11 +256,32 @@ def main():
         upx = derive_um_per_px(size, pix, objres) if (size and pix and objres is not None) else None
         line = f"  [{i}] size={size} pix={pix} center={cen} rot={rot}"
         if upx:
-            line += f"  -> ~{upx[0]:.3f} um/px (cross-check; raster expect ~0.909)"
+            # um/px is zoom-dependent (sizeXY is the scan angle, which shrinks with
+            # zoom), so there is NO fixed expected value -- do not compare against a
+            # hardcoded constant. Report the metadata-derived value directly
+            # (objRes * sizeXY / pixels), plus X/Y isotropy and FOV as the sanity check.
+            ux, uy = float(upx[0]), float(upx[1])
+            try:
+                iso = "iso" if abs(ux - uy) <= 0.01 * max(ux, uy) \
+                      else f"ANISO dx/dy={ux / uy:.3f}"
+                fov_x = ux * float(pix[0])
+                line += (f"  -> {ux:.3f}/{uy:.3f} um/px ({iso}; FOV~{fov_x:.0f}um) "
+                         f"[objRes x sizeXY/pix; zoom-derived]")
+            except Exception:
+                line += f"  -> {ux:.3f}/{uy:.3f} um/px [zoom-derived]"
         print(line)
-        snapshot["imaging_scanfields"].append(
-            {"sizeXY": size, "pixelResolutionXY": pix, "centerXY": cen,
-             "rotation": rot, "um_per_px_xcheck": upx})
+        sf_rec = {"sizeXY": size, "pixelResolutionXY": pix, "centerXY": cen,
+                  "rotation": rot, "um_per_px_xcheck": upx}
+        # additive fields (do not remove um_per_px_xcheck; contract-compatible)
+        if upx:
+            try:
+                ux, uy = float(upx[0]), float(upx[1])
+                sf_rec["um_per_px_xy"] = [ux, uy]
+                sf_rec["isotropic"] = bool(abs(ux - uy) <= 0.01 * max(ux, uy))
+                sf_rec["fov_um_xy"] = [ux * float(pix[0]), uy * float(pix[1])]
+            except Exception:
+                pass
+        snapshot["imaging_scanfields"].append(sf_rec)
     als_in_roi = find_in(roi, "stimulus")
     print(f"  StimulusField (ALS line) present in RoiGroups: {als_in_roi}")
     snapshot["als"]["stimulusfield_in_roigroups"] = als_in_roi

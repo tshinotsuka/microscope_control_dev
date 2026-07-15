@@ -1,7 +1,7 @@
 # NEXT SESSION kickoff — 取得側（次回）
 
 ```
-last_updated:   2026-07-13
+last_updated:   2026-07-14
 
 priority_truth: in_vivo_water_imaging_brain/docs/strategy_roadmap.md（優先順位の単一の正）
 
@@ -58,22 +58,38 @@ scope:          次セッションの頭出し。状態の正本＝status.md / r
 
 ## 2. 実機前チェック（preflight）
 
-### ★ C5（frame queue overflow）— 07-13 追加・高速 raster では必須
-- **UF を投入**（**SI 再起動で毎回消える**）→ `struct2table` で **3件・Enable=true** を目視検証。
-  投入しないと **injector が無警告で撃たれない**。
-  ```matlab
-  hSI.hUserFunctions.userFunctionsCfg = struct( ...
-    'EventName',   {'acqModeStart','acqAbort','acqDone'}, ...
-    'UserFcnName', {'syncArmStart','syncDisarm','syncDisarm'}, ...
-    'Arguments',   {{},{},{}}, ...
-    'Enable',      {true,true,true});
-  struct2table(hSI.hUserFunctions.userFunctionsCfg)
-  ```
-- **viewport は残す**（**消すな**＝`hSelectedViewport` 空で毎フレーム例外 → 即 overflow）。
-- **live histogram を別ウィンドウに分離する**（これが C5 の決め手）。
-- **grab 中は window に触らない・設定を変えない**（UI イベントが main thread に割り込む）。
-- **property を変えたら必ず読み返して検証**（`channelDisplay` は console set が**黙って無視**される・GUI が唯一の経路）。
-- **警告 ≠ overflow**: `Frame processing may be too slow` のみ＝**frame 喪失なし・続行可**／`Frame queue overflow`＝**frame 喪失・データ破棄**。
+### ★ 取得前 SOP（2026-07-14 確定・コード化済み）
+
+```matlab
+% 1) 起動時（hSI.startUpScript = 'rigStartup' にしておけば自動）
+rigStartup();            % 描画 off / striping / logFramesPerFile=Inf / feedback off
+
+% 2) injector を使う日だけ（opt-in。使わない人には刺さらない）
+injectorEnable();        % UF 3件を登録＋検証
+%    → syncControlPanel で着弾 cycle# を入力 → Apply & Arm
+%    → 大きい N では R(Hz) を下げる（buffer = N × cycle × R）
+
+% 3) grab 直前に必ず（意図と実際を突き合わせ、FAIL なら撮らない）
+preflight(true);         % injector を使う日／使わない日は preflight(false)
+
+% 4) 使い終わったら
+injectorDisable();       % UF を消す（他ユーザが意図せず撃たないため）
+```
+
+**本番 raster 設定**: 12.06Hz・`pixelBinFactor=11`・`enableScanfieldDisplays=false`・
+`stripingEnable=true`・save 4ch・zoom×3（**1.308 µm/px**・FOV 167µm）。**3 run クリーン**。
+
+**grab 中の禁止事項**
+- **window に触らない・設定を変えない**（UI イベントが main thread に割り込む）
+- **viewport を消さない**（`hSelectedViewport` 空 → 毎フレーム例外 → 即 overflow）
+- **arm 後に scan rate を変えない**（buffer の遅延は「秒」で焼かれる → 着弾が無警告でずれる。
+  変えたら **Apply & Arm で再 arm**）
+
+**警告 ≠ overflow**
+- `Frame processing may be too slow` のみ → **frame 喪失なし・続行可**
+- `Frame queue overflow` → **frame 喪失・そのデータは破棄**
+
+**property を set したら必ず読み返して検証**（`channelDisplay` は黙って無視される）。
 
 ### 既存
 - **C1（対物切替）**: copyfile で `named→default` → `hCS.load()`。装着対物の `hSI.objectiveResolution` を `objective_calibration.yaml` と照合（指紋 hCSMicron 対角=1/objRes：25x=0.0269/10x=0.0223）。**MDF `classDataFileName` は default 固定**。
@@ -131,5 +147,6 @@ scope:          次セッションの頭出し。状態の正本＝status.md / r
 - 内部仕様: `docs/scanimage_vdaq_internals.md`
 - 契約 schema: `schemas/trigger_sync.schema.json`（v0.3.0）
 - C1 contract: `contracts/c1_pixel_size/{c1_25xOlympus_ref.json, c1_10xThorlabs_TL10X2P_ref.json, objective_calibration.yaml}`
-- UF/GUI: `src/matlab/{syncArmStart,syncDisarm,syncControlPanel}.m`（v4＋GUI v2）
+- UF/GUI: `src/matlab/{syncArmStart,syncDisarm,syncControlPanel}.m`（v4＋GUI v2・STALE に cycle period 比較を追加）
+- 運用コード: `src/matlab/{rigStartup,injectorEnable,injectorDisable,preflight}.m`（2026-07-14 新規）
 - ツール: `src/python/{datarecorder_loader,als_loader,make_trigger_sync,als_inject_align,diag_ttl,sweep_quality,qc_core,qc_dashboard,dump_si_metadata,emi_quant}.py`

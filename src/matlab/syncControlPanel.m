@@ -264,11 +264,30 @@ function H = syncControlPanel(parent)
             if ~isempty(a) && isstruct(a) && isfield(a,'N')
                 tt = ''; if isfield(a,'t_arm'), tt = char(a.t_arm); end
                 H.lastArmed.Text = sprintf('last arm: N=%d (#%d)  %s', a.N, a.N+1, tt);
+
+                % --- STALE 判定 -------------------------------------------
+                % (1) N が変わった (2) cycle period が変わった
+                % (2) が重要: buffer の遅延は「秒」で焼かれている
+                %     (lead = N x cycle_period x R)。arm 後に scan rate を変えると
+                %     同じ秒数が別の cycle 数を指す = 着弾が無警告でずれる。
+                %     N は一致したままなので (1) だけでは検出できない。
+                staleMsg = '';
                 if armed && a.N ~= curN
-                    H.stale.Text = sprintf(['STALE: armed N=%d (#%d) != field #%d ' ...
-                        '-> press Apply & Arm'], a.N, a.N+1, curN+1);
-                else
+                    staleMsg = sprintf('STALE: armed N=%d (#%d) != field #%d', ...
+                                       a.N, a.N+1, curN+1);
+                elseif armed && isfield(a,'cycle_period_s')
+                    liveT = H.fCyc.Value * 1e-3;    % 表示中の live cycle [s]
+                    if liveT > 0 && abs(a.cycle_period_s - liveT) > 0.01*liveT
+                        landsOn = round(a.N * a.cycle_period_s / liveT) + 1;
+                        staleMsg = sprintf(['STALE: armed cyc %.2f ms != live %.2f ms ' ...
+                            '-> 着弾は #%d (#%d ではない)'], ...
+                            a.cycle_period_s*1e3, liveT*1e3, landsOn, a.N+1);
+                    end
+                end
+                if isempty(staleMsg)
                     H.stale.Text = '';
+                else
+                    H.stale.Text = [staleMsg '  -> press Apply & Arm'];
                 end
             else
                 H.lastArmed.Text = 'last arm: --';

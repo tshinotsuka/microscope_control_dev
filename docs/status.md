@@ -24,40 +24,89 @@ C5（frame queue overflow）closed＝4ch/16.7Hz/20000frame クリーン完走。
 
 ---
 
-## 0. 現在地（2026-07-13）— C5 frame queue overflow closed
+## 0. 現在地（2026-07-14）— C5 frame queue overflow closed ＋ 本番 raster 設定確定
 
-**raster 高速取得の実用ブロッカーを解消。4ch・16.7Hz・20000frame をクリーン完走。**
+**高速 raster の実用ブロッカーを解消し、本番設定を 3 run クリーンで確定。**
 
-### C5（frame queue overflow）closed（2026-07-13）
-- **root cause**: **MATLAB main-thread の per-frame 処理が frame period（16.7Hz＝60ms）に間に合わない**。
-  コストの主体は **(a) live histogram の per-frame 更新**（`DataManager.stripeAcquired` →
+### 本番 raster 設定（2026-07-14 確定・3 run クリーン）
+
+| 項目 | 値 |
+|---|---|
+| frame rate | **12.06 Hz**（cycle 82.92 ms） |
+| `pixelBinFactor` | **11** |
+| `enableScanfieldDisplays` | **false**（描画 off ＝ overflow 対策の本丸） |
+| `stripingEnable` | **true** |
+| `channelSave` | **1 2 3 4**（記録 4ch フル） |
+| pixels/lines | 128 × 128・zoom×3 → 視野 4.5° |
+| **pixel size** | **1.308 µm/px**（FOV 167 µm）＝ objRes 37.2 × 4.5 / 128 |
+| framesPerSlice | 15000（raster は有限値。`Inf` は ALS 用） |
+
+**検証**: 3 run クリーン（20000 frame 完走 1 本＋短 run 2 本）・警告ゼロ。
+16.7Hz + bin8 は完走するが警告が出て天井際、**32/64Hz は overflow**。
+
+### C5（frame queue overflow）root cause
+- **MATLAB main-thread の per-frame 処理律速**。コストの主体は
+  **(a) live histogram の per-frame 更新**（`DataManager.stripeAcquired` →
   `notify('HistogramDataUpdated')` → `HistogramsGui.updateHistograms`）と
-  **(b) 表示 ch 数ぶんの描画**。**disk・帯域・PC スペックは無関係**（2.2 MB/s で溢れる＝
-  NVMe には無意味な低負荷。**シングルスレッドの壁**で生スペックを上げても天井は動かない）。
-- **解（実機 PASS）**: **viewport は残す ＋ live histogram を別ウィンドウに分離**。
-  - 4ch・histogram 分離なし → **12000 frame で overflow**
-  - 4ch・**histogram 別ウィンドウ** → **20000 frame 完走** ✅（警告は出るが overflow なし＝frame 喪失なし）
-  - 1ch（save も display も 1）→ 完走するが**記録 1ch＝本番要件を満たさない**
-- **【罠】viewport を消すな**: 消すと `HistogramsGui.updateHistograms` が `hSelectedViewport` 空で
-  **frame ごとに例外**を投げ、例外処理の重さで **即 overflow**。「負荷を減らそうと viewport を消す」は
-  **逆効果**（過去の「ch を 4→1 に減らしたら数枚で止まった」という矛盾はこれが原因）。
-- **`channelDisplay` は console から set できない**（`[]` も `1` も**エラーなく黙って無視**される）。
-  **GUI（CHANNELS ウィンドウ）が唯一の設定経路**。→ **set したら必ず読み返して検証**。
-- **`channelSave` と `channelDisplay` は連動**（`channelSave=[1 2 3 4]` にすると `channelDisplay` も
-  4ch に戻る）。**「save 4ch × display 1ch」は作れない**＝「記録は 4ch のまま描画だけ減らす」逃げ道は無い。
-- **既に最適化済みで削り代なし**: `bidirectional=true` / `pixelBinFactor=8` /
-  `recordScannerFeedback=false` / `logFramesPerFile=Inf` / `stripingEnable=false`。
-  → **天井を決めているのは GUI の per-frame 処理**（galvo 側・logging 側ではない）。
-- **警告 ≠ overflow**: `Frame processing may be too slow` のみ＝**frame 喪失なし・続行可**。
-  `Frame queue overflow`＝**frame を失っている・そのデータは破棄**。
-- **対照で棄却**: disk speed（C/D とも NVMe）／tif-h5 同一ディレクトリ／injector DoTask（arm 外しても再現）／
-  `syncControlPanel` timer（閉じても再現）／Data Recorder Time Plot（非表示でも再現）。
-- 詳細: `docs/frame_queue_overflow_analysis.md`。
+  **(b) 表示 ch 数ぶんの描画**。
+- **disk・帯域・PC スペックは無関係**（2.2 MB/s で溢れる）。**GPU も正常**
+  （RTX 5060 Ti・hardware・`HardwareSupportLevel: Full`）。
+- **描画パスは WebGL/ANGLE 経由**（`rendererinfo`）。`SceneTree ... replaceChild` は
+  DOM API 由来＝MATLAB の Web グラフィックス層。**SI2026 は MATLAB 2025b 以降が必須**
+  （公式 changelog）なので、旧 OpenGL 描画に戻す逃げ道は**無い**。構造的コスト。
+- → **描画を per-frame から外すのが唯一の解**。
 
-### UF は永続化されない（重要・別件・2026-07-13）
-`hSI.hUserFunctions.userFunctionsCfg` は **SI 再起動のたびに消える**（永続化しない方針）。
-消えた状態で grab すると **injector が自動 arm されず、警告もなく撃たれないまま撮り切る**（実発生）。
-**毎起動で投入＋検証必須**（preflight）。
+### ★ 正しいノブは `enableScanfieldDisplays`（`channelDisplay` ではない）
+- **`channelDisplay` は console から set できない**（`[]` も `1` も**エラーなく黙って無視**）。
+  GUI が唯一の経路。**set したら必ず読み返して検証**。
+- **Receive が上位・Save/Display はそれに追従**。4ch 記録が必須である限り
+  **`channelDisplay` は 4ch から下げられない**（`channelSave=[1 2 3 4]` にすると
+  `channelDisplay` も 4ch に戻る）。「save 4ch × display 1ch」は**作れない**。
+- **`enableScanfieldDisplays = false`** なら **Receive 4ch のまま描画だけ止まる**＝正解。
+  console set が効き、**property なので `rigStartup` に書け・preflight で assert できる**。
+
+### 【罠】viewport を消すな
+消すと `HistogramsGui.updateHistograms` が `hSelectedViewport` 空で **frame ごとに例外**
+を投げ、例外処理の重さで**即 overflow**。「負荷を減らそうと viewport を消す」は**逆効果**
+（「ch を 4→1 に減らしたら数枚で止まった」という矛盾はこれが原因）。
+
+### 対照で棄却
+disk speed（C/D とも NVMe）／tif-h5 同一ディレクトリ／injector DoTask（arm 外しても再現）／
+`syncControlPanel` timer（閉じても再現）／Data Recorder Time Plot（非表示でも再現）／
+GPU・ソフトウェア描画（hardware 確認済）。
+
+### injector（12.06Hz でも deterministic・実測一致）
+- N=2200・cyc 82.92 ms・R=2000 Hz → 指令 delay **182.424 s**、
+  実測 `delay after frame1` = **182.4240 s**（**完全一致**）・着弾 **#2202**。
+- TTL: 単一エッジ・150 ms・5.08 V・clean（`diag_ttl` VERDICT clean）。head_pad 1.98 s。
+- **大きい N では R を下げる**: buffer = `N × cycle_period × R`。
+  N=3000/R=1e5 → nSamp 1798 万（**~144 MB**）。**R=2000 なら 36 万（~2.9 MB）**。
+  分解能 0.5 ms は cycle 82.92 ms に対して十分。
+- **【構造的な穴】arm 後に scan rate を変えると着弾がずれる**。buffer の遅延は「秒」で
+  焼かれるため、同じ秒数が別の cycle 数を指す。**N は一致したままなので従来の STALE 検出
+  （N のみ比較）では捕捉できない** → `syncControlPanel` の STALE に cycle period 比較を追加、
+  `preflight` でも assert。
+
+### UF は永続化されない（重要）
+`hSI.hUserFunctions.userFunctionsCfg` は **SI 再起動のたびに消える**。消えた状態で grab すると
+**injector が自動 arm されず、警告もなく撃たれないまま撮り切る**（実発生）。
+**injector は opt-in**（`injectorEnable()` / `injectorDisable()`）とし、
+**`preflight(useInjector)` が意図と実際の食い違いを両方向で検出**する。
+
+### 運用 SOP
+1. `rigStartup`（`hSI.startUpScript` に登録）→ 描画 off・striping・logging 設定を自動適用
+2. injector を使う日のみ `injectorEnable()`
+3. **grab 前に必ず `preflight(useInjector)`** → FAIL なら撮らない
+4. **grab 中は window に触らない・設定を変えない**
+5. **警告 ≠ overflow**: `Frame processing may be too slow` のみ＝frame 喪失なし・続行可／
+   `Frame queue overflow`＝frame 喪失・**データ破棄**
+
+詳細: `docs/frame_queue_overflow_analysis.md`。
+
+### ★ pixel size は metadata 由来必須（A-4 が待ったなし）
+zoom×3 の本番設定では **1.308 µm/px**。C1 の較正値（25x = 0.981 µm/px @ zoom1）とは**異なる**
+（objRes × 視野角 / pixels で決まるため）。**`--px-per-um` の決め打ちは全て誤る**
+（1.1 も 0.981 も 0.908 も不可）。figure は **dump の metadata 由来**にすること。
 
 ---
 
@@ -119,17 +168,23 @@ C5（frame queue overflow）closed＝4ch/16.7Hz/20000frame クリーン完走。
 
 ## 4. 既知の注意
 
-- **C5 frame queue overflow（07-13 closed）**: 律速は **MATLAB main-thread の per-frame 処理**
-  （主体＝live histogram 更新 ＋ 表示 ch 数ぶんの描画）。**disk/帯域/PC スペック無関係**。
-  **解＝viewport は残す ＋ live histogram を別ウィンドウに分離**（4ch/16.7Hz/20000frame 完走）。
-  **viewport を消すな**（毎フレーム例外 → 即 overflow）。**`channelDisplay` は console から set 不可**
-  （黙って無視・GUI が唯一の経路・**必ず読み返して検証**）。**`channelSave`↔`channelDisplay` は連動**
-  （save 4ch × display 1ch は作れない）。**grab 中は window に触らない・設定を変えない**。
-  **警告（frame 喪失なし・続行可）と overflow（frame 喪失・破棄）を区別**。詳細
-  `frame_queue_overflow_analysis.md`。
+- **C5 frame queue overflow（07-14 closed）**: 律速は **MATLAB main-thread の per-frame 処理**
+  （live histogram 更新 ＋ 表示 ch 数ぶんの描画）。**disk/帯域/PC/GPU 無関係**（GPU は hardware 正常・
+  描画は WebGL/ANGLE 経由＝SI2026+MATLAB2025b の構造的コストで回避不能）。
+  **正しいノブは `enableScanfieldDisplays=false`**（`channelDisplay` は console set が**黙って無視**され、
+  かつ Receive 追従で 4ch から下げられない）。**viewport を消すな**（毎フレーム例外 → 即 overflow）。
+  **本番設定＝12.06Hz + bin11 + 描画 off + striping**（3 run クリーン）。**grab 中は window に触らない**。
+  **警告（frame 喪失なし）と overflow（frame 喪失・破棄）を区別**。詳細 `frame_queue_overflow_analysis.md`。
+- **injector: arm 後に scan rate を変えるな**: buffer の遅延は「秒」で焼かれるため、
+  **N が同じでも着弾 cycle がずれる**（無警告）。変えたら **Apply & Arm で再 arm**。
+  STALE 検出（cycle period 比較）と `preflight` の assert で防御。
+  **大きい N では R(Hz) を下げる**（buffer = N × cycle × R。N=3000/R=1e5 で ~144MB）。
 - **UF は永続化されない（07-13）**: SI 再起動で `userFunctionsCfg` が消える。消えたまま grab すると
-  **injector が自動 arm されず無警告で撃たれない**。**毎起動で投入＋`struct2table` で検証**。
-- **C1 pixel size（06-23 closed）**: 正しいノブは **live property**（MDF scalar は classData に shadow＝前回罠）。対物切替は **copyfile で named↔default → `hCS.load()`**（A 運用）。**classDataFileName は default 固定**（named を指すと active 汚染＝今回事故）。指紋 hCSMicron 対角=1/objRes。graticule は long-baseline 2交点法（near-DC FFT 不可）。
+  **injector が無警告で撃たれない**。**injector は opt-in**（`injectorEnable`/`injectorDisable`）＋
+  **`preflight(useInjector)` が両方向を検証**。
+- **pixel size は metadata 由来必須**: zoom で µm/px が変わる（zoom×3 → 1.308 µm/px）。
+  **`--px-per-um` の決め打ちは全て誤り**（1.1 / 0.981 / 0.908 いずれも不可）。dump の metadata を使う。
+- **C1 pixel size（06-23 closed）**- **C1 pixel size（06-23 closed）**: 正しいノブは **live property**（MDF scalar は classData に shadow＝前回罠）。対物切替は **copyfile で named↔default → `hCS.load()`**（A 運用）。**classDataFileName は default 固定**（named を指すと active 汚染＝今回事故）。指紋 hCSMicron 対角=1/objRes。graticule は long-baseline 2交点法（near-DC FFT 不可）。
 - **1-min scan stop（closed）**: 有限 `framesPerSlice` → `Inf`。raster 切替時は再設定。
 - **injector（DoTask v4）**: WG 廃止。`cfgSampClkTiming` は 'not done'→property 代替・`sampleMode` 既定 continuous→finite 必須・D3.2 は WG Remove で解放。
 - **recorder 末尾切れ（cosmetic）**: head_pad 大の run で末尾数 cyc を切るだけ。stop 2-3s 余白で 1000/1000。
@@ -160,7 +215,7 @@ C5（frame queue overflow）closed＝4ch/16.7Hz/20000frame クリーン完走。
 
 | 日付 | 変更 |
 |---|---|
-| 2026-07-13 | **C5（frame queue overflow）closed＝4ch/16.7Hz/20000frame クリーン完走**。root cause: MATLAB main-thread の per-frame 処理が frame period に間に合わない（主体＝live histogram の per-frame 更新＋表示 ch 数ぶんの描画）。disk/帯域/PC スペックは無関係（2.2MB/s で溢れる＝シングルスレッドの壁）。解＝**viewport は残す＋live histogram を別ウィンドウに分離**（分離なし 4ch は 12000frame で overflow → 分離で 20000 完走）。**viewport を消すのは禁じ手**（`hSelectedViewport` 空で `HistogramsGui.updateHistograms` が毎フレーム例外 → 即 overflow。過去の「ch を減らしたら悪化」の矛盾はこれが原因）。**`channelDisplay` は console から set 不可**（黙って無視・GUI が唯一の経路）＝**07-09 版の「channelDisplay=[] で解決」は読み返しを怠った誤結論・撤回**。**`channelSave`↔`channelDisplay` 連動**で save4ch×display1ch は作れない。既に `bidirectional=true`/`pixelBinFactor=8`/`recordScannerFeedback=false`/`logFramesPerFile=Inf`/`stripingEnable=false`＝galvo・logging 側に削り代なし。対照棄却: disk speed／tif-h5 同一 dir／injector DoTask／panel timer／Time Plot。**別件: UF は永続化されず SI 再起動で消える**（消えたまま grab すると injector が無警告で撃たれない）＝毎起動で投入＋検証必須。詳細 `frame_queue_overflow_analysis.md`。 |
+| 2026-07-14 | **C5（frame queue overflow）closed ＋ 本番 raster 設定確定（3 run クリーン）**。設定＝**12.06Hz・pixelBinFactor=11・`enableScanfieldDisplays=false`・`stripingEnable=true`・save 4ch・zoom×3（1.308 µm/px・FOV 167µm）**。root cause＝**MATLAB main-thread の per-frame 処理律速**（live histogram 更新＋表示 ch 数ぶんの描画）。**disk/帯域/PC/GPU すべて無関係**（GPU=RTX5060Ti・hardware 正常。描画は **WebGL/ANGLE** 経由＝`SceneTree...replaceChild` は DOM 由来。**SI2026 は MATLAB 2025b 必須**＝旧 OpenGL に戻す逃げ道なし＝構造的コスト）。**正しいノブは `enableScanfieldDisplays`**（`channelDisplay` は console set が**黙って無視**され、Receive 追従で 4ch から下げられない＝save4ch×display1ch は作れない）。**viewport を消すのは禁じ手**（`hSelectedViewport` 空で毎フレーム例外 → 即 overflow。「ch を減らしたら悪化」の矛盾の正体）。16.7Hz+bin8 は完走するが警告（天井際）、32/64Hz は overflow。対照棄却: disk／tif-h5 同一 dir／injector／panel timer／Time Plot／GPU。**injector は 12.06Hz でも deterministic**（N=2200・R=2000 → 指令 182.424s ＝ 実測 182.4240s・着弾 #2202・TTL clean・head_pad 1.98s）。**構造的な穴を発見**: buffer の遅延は「秒」で焼かれるため **arm 後に scan rate を変えると N が同じでも着弾がずれる**（無警告）→ STALE 検出に cycle period 比較を追加＋`preflight` で assert。**大きい N では R を下げる**（N=3000/R=1e5 で ~144MB → R=2000 で 2.9MB）。**UF は永続化されない**（再起動で消え、injector が無警告で撃たれない）→ **opt-in 化**（`injectorEnable`/`injectorDisable`）＋ **`preflight(useInjector)` が意図と実際を両方向で検証**。新規コード: `rigStartup.m`／`injectorEnable.m`／`injectorDisable.m`／`preflight.m`。**pixel size は metadata 由来必須**（zoom で変わる・`--px-per-um` 決め打ちは全て誤り）。 |
 | 2026-06-23 | **C1（pixel size・SI metadata SOP）closed＝(A) engineering ゲート完全クローズ**（実機＋graticule）。root cause: SI2026 は objectiveResolution↔hCSMicron link・MDF scalar 編集は persist 済み classData に shadow＝前回 15 復帰の真因→正しいノブは live property（hCSMicron 自動追従・persist・指紋 対角=1/objRes）。2対物 graticule 較正（R1L3S3P1・long-baseline 2交点法・near-DC FFT は分解能不足で不可）: 25xOlympus 37.2/0.981µm/px/502µm、10xThorlabs TL10X-2P(NA0.5) 44.85/1.182µm/px/605µm（各2本一致・X/Y 等方・dump reported=実測一致 PASS）。multi-objective 運用A（active=default 固定・named は copyfile・save/load は引数なし=active のみ・classDataFileName は named 不可=指すと汚染→今回事故/復旧・load 往復 verify）。3重保護（named mat＋MDF seed 37.2＋yaml 台帳）。contract: c1_25xOlympus_ref.json/c1_10xThorlabs_TL10X2P_ref.json/objective_calibration.yaml。CoordinateSystems 実パス=MicroscopeMDF.ConfigData\2026\CoordinateSystems\。figure は --px-per-um 1.1（+8% 誤）廃止→metadata 由来（A-4）。env に tifffile。A-5（logFileStem/ALS3ファイル/scan_mode=metadata）突合済。 |
 | 2026-06-20 | **in-vivo 準備: C2 behavior 契約 closed（schema 0.3.0 recorded_channels・実 ALS VALID・inject #501）＋C4 EMI=mains 訂正＋C1 pixel-size 摘発（pending）＋GUI v2（target-cycle 直接・STALE+Apply&Arm）**。in-vivo runsheet 作成。コード配置決定（figure→解析）。 |
 | 2026-06-19 | **R1（契約 emission）PASS＋cycle_period 自動化＋emitter 一本化**。3 run sidecar VALID・inject #501。`make_trigger_sync` 単一正本（schema const pin）。 |

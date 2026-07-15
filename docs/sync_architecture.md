@@ -81,17 +81,56 @@ MouseLand（Facemap/DLC は後段解析）。
 - t0 正本は不変: WG 出力 D3.2 を T 分岐で AI7（Data Recorder 'Legato130_TTL'）に録る（§2・§3）。解析側 als_inject_align は不変。
 - 検証（→ method_a_fixedframe_injection_runsheet.md）: finite 単発の正 config で複数 run を取り直し、
   als_inject_align の着弾 cycle が全 run で N に一致すれば deterministic 成立＝本番前ゲート② PASS。
+
+### 3.5.1 【構造的な穴】buffer 遅延は「秒」で焼かれる — arm 後に scan rate を変えると着弾がずれる（2026-07-14）
+
+v4 DoTask は注入遅延を **buffer 先頭のゼロ数**で表現する（`lead = N × cycle_period_s × R_Hz`）。
+つまり buffer が保持するのは **絶対時間（秒）** であって cycle 数ではない。`syncArmStart` は arm 時に
+live の `hRoiManager.scanFramePeriod`（＝そのときの cycle period）を読んで buffer を作る。
+
+**罠**: arm した後に scan rate を変えると、buffer の秒数は固定のまま frame_clock の周期だけが変わり、
+**同じ秒数が別の cycle 数を指す**＝着弾 cycle が無警告でずれる。
+
+- 実例（2026-07-14）: arm 時 16.7 Hz（cyc 59.88 ms）で N=3000 → buffer 遅延 179.64 s。その後 scan を
+  12.06 Hz（cyc 82.9 ms）に変更 → 179.64 s ÷ 0.083 s ≈ **cycle #2202 に着弾**（狙い #3001 ではない）。
+- **従来の STALE 検出は N のみ比較**（`armed N != field N`）なので、**N が一致したままの cycle-period 変化を
+  検出できない**。GUI 上は「正しく armed」に見える。
+
+**対策（2 段）**:
+1. **運用**: arm 後に scan rate を変えたら**必ず再 arm**（GUI: Apply & Arm）。
+2. **防御（実装）**: `syncControlPanel` の STALE 検出に **cycle period の比較**を追加（armed の
+   `cycle_period_s` と live を突き合わせ、ずれ先の cycle# を明示）。`preflight(useInjector)` でも
+   armed cycle period vs live を assert し、食い違えば grab を止める（`src/matlab/preflight.m`）。
+
+> 根治は「秒でなく frame_clock エッジをハード計数して N 発目で撃つ」だが、`cfgSampClkTiming` が
+> 使えない制約（'not done'）ゆえ external-clock DoTask の可否は要 probe。当面は再 arm ＋ assert で担保。
+
+### 3.5.2 大きい N では R_Hz を下げる（buffer 肥大の回避・2026-07-14）
+
+buffer サイズ = `N × cycle_period × R_Hz` サンプル。R_Hz は probe 由来の既定 1e5 のままだと large-N で肥大する
+（N=3000・cyc 59.88 ms・R=1e5 → nSamp 1798 万 ≈ **144 MB**。その alloc が acqModeStart スレッドを固める）。
+**R=2000 なら 36 万 ≈ 2.9 MB**（50 分の 1）で、分解能 0.5 ms は cycle 数十 ms に対して十分。
+GUI の `R (Hz)` を N に応じて下げる（恒久策は R を samples/cycle から自動算出して buffer を O(N) に固定＝GUI 改善の宿題）。
 ---
 
 ## 4. 設計ルール（lessons）
 
 1. **per-frame ソフトを同期経路に置かない**：`frameAcquired` の MATLAB User Function は高フレームレートで
-   `Frame queue overflow` を誘発（実測 17/33Hz で UF 有り→overflow）。**イベントは acqModeStart 1 回 or ハードトリガ**で撃つ（§3.5）。
-   2026-06-05 galvo 16.7 Hz で acqModeStart 単発（frameAcquired 空）→ overflow 無しを確認。33 Hz overflow は display/保存側と判断（A/B 未）。
+   `Frame queue overflow` を誘発。**イベントは acqModeStart 1 回 or ハードトリガ**で撃つ（§3.5）。
+   **overflow の真因は per-frame の MATLAB 処理律速（2026-07-14 確定）**＝主体は **live display の描画**
+   （SI2026 は WebGL/ANGLE 経由の描画で per-frame が重い＝MATLAB 2025b 必須の構造的コスト・回避不能）と
+   **表示 ch 数ぶんの scene 更新**。disk/帯域/PC/GPU は無関係（GPU は hardware 正常）。
+   **対策＝`hSI.hDisplay.enableScanfieldDisplays=false`**（描画 off・記録は不変。`channelDisplay` は
+   console set が黙って無視され Receive 追従で下げられない）＋ striping ＋ **viewport は消さない**
+   （消すと `HistogramsGui` が毎フレーム例外→即 overflow）。詳細 `frame_queue_overflow_analysis.md`。
 2. **イベント＝Aux Trigger（TIFF・resonant 任意）、t0/連続/frame_clock＝Data Recorder（HDF5）**。混ぜない。
 3. **1 クロックドメイン**：全ストリームを vDAQ クロックに載せ、別クロック機器は**記録した TTL エッジ**で vDAQ に写像。
 4. **loose coupling**：本 doc が同期設計の正本。`status.md` は名前参照（実装状態は status、設計は本 doc）。
-5. **取得レート**：frame は現 PC で ~33–50Hz 上限。Track-M の `dt≤MTT/8` は frame 高速化 or **line-scan** で確保（status §2 #3b）。
+5. **取得レート**：天井は galvo でなく **MATLAB per-frame 処理**（描画 off でも frame period 30–60 ms 相当）。
+   実測（4ch・描画 off・striping）: **12.06 Hz は 3 run クリーン**、16.7 Hz は完走するが警告（天井際）、
+   **32/64 Hz は overflow**。**本番 raster ＝ 12.06 Hz + pixelBinFactor=11 + 描画 off**（`status.md` §0）。
+   さらに上げるには per-frame の pixel 数を削る（1 箇所なら zoom / linesPerFrame↓。radial front は
+   血管周囲のみで科学的にも妥当）。Track-M の `dt≤MTT/8` はこの範囲で確保。
 6. **recorder-start≠frame-0**：Auto-Start は frame 1 前から録る（head pad 非ゼロ）。整列は frame_clock にアンカーし、recorder-start を frame-0 と仮定しない（§2・2026-06-05）。
 
 ---
@@ -159,4 +198,5 @@ MouseLand（Facemap/DLC は後段解析）。
 | 2026-06-05 | **galvo e2e go**。injector t0 を Data Recorder(`AI7`) で記録・確認、frame clock を `D0.0`→`AI6` で記録し整列クロスチェックに使用。決定: **recorder-start≠frame-0**（Auto-Start head pad ~2 s 実測 1.975 s）→ 注入は **frame_clock にアンカー**（galvo/resonant）／**frame rate は median 間隔**。`trigger_sync.schema.json` を draft（§2 参照）。§2 同期正本・§3 injector/frame clock 行と物理線（AI7/D0.0/AI6 confirmed）・§4 lesson 6・§5 Phase1・§6 recipe を更新。 |
 | 2026-06-04 | **注入 t0 の正本を Data Recorder の TTL エッジに一本化（全 scan モード共通）**。発見：Aux Trigger の timestamp は docs 上 **resonant 限定・TIFF ヘッダ書き込み**で、galvo は要検証・ALS は TIFF を吐かない → TIFF-aux 依存を外し、**イベント（注入・刺激）も Data Recorder に TTL で記録**（空き AI 経由、DI 可なら DI）。§1 記録機構・§2 同期正本・§3 injector 行・§6 recipe を更新。Aux Trigger は resonant 時の任意クロスチェックに格下げ。t0 概念（タイミングは任意・t0 は実エッジの記録＝時間ゼロ・物理到達遅延は別オフセット）を明記。**契約影響**：roadmap §3 の「注入 t0=TIFF Aux」→「Data Recorder TTL」へ。 |
 | 2026-06-04 | §4.5「デバイス選定と早期判断」を追加：階層 T1 vDAQ-native / **T2 Arduino** / T3 Bpod・pyControl＋別PC。**早期判断トリガ 2 問**。Phase 4 に §4.5 参照を付記。 |
+| 2026-07-14 | **§3.5.1 追加＝injector の構造的な穴（buffer 遅延は秒で焼かれる→arm 後の scan rate 変更で着弾が無警告でずれる。実例 N=3000 が #2202 着弾）**。STALE 検出に cycle period 比較を追加・`preflight` で assert。§3.5.2＝大 N では R_Hz を下げる（144MB→2.9MB）。§4-1 overflow 真因を確定（per-frame MATLAB 描画律速・WebGL/ANGLE 構造的コスト・`enableScanfieldDisplays=false` が解・viewport 消すな）。§4-5 取得レート天井を実測更新（12.06Hz 本番・32/64Hz overflow）。 |
 | 2026-06-04 | 初版。同期設計の正本として新設。原則・vDAQ の二役・同期正本・モダリティ別マップ・設計ルール・Phase 0–4・整列 recipe を収載。injector は §3.5 から実装例として昇格。 |

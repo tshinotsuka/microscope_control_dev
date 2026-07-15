@@ -1,9 +1,9 @@
 # Frame queue overflow / "frame processing too slow" — 原因究明と対策
 
 ```
-last_updated: 2026-07-13
-status:       RESOLVED（実機で 4ch / 16.7Hz / 20000frame クリーン完走）。
-              解＝viewport は残す ＋ live histogram を別ウィンドウに分離。
+last_updated: 2026-07-14
+status:       RESOLVED — 本番設定 3 run クリーン（12.06Hz・bin11・描画 off・save 4ch）。
+              正しいノブは enableScanfieldDisplays（channelDisplay ではない）。
               ※ 07-09 版の結論（channelDisplay=[] で解決）は誤り。本版で全面訂正。
 related:      status.md / in_vivo_migration_runsheet.md / NEXT_SESSION_kickoff.md
 scope:        「推奨スペックPCなのに低負荷で警告/overflow」の機序と、実機で確定した運用解。
@@ -15,30 +15,31 @@ scope:        「推奨スペックPCなのに低負荷で警告/overflow」の�
 
 **真因＝MATLAB main-thread の per-frame 処理が frame period に間に合わないこと。**
 コストの主体は **(a) live histogram の per-frame 更新** と **(b) 表示 ch 数ぶんの描画**。
-disk・データ帯域・CPU/RAM は無関係（**2.2 MB/s で溢れる**＝帯域の問題ではない）。
+**disk・帯域・CPU/RAM・GPU はすべて無関係**（2.2 MB/s で溢れる／GPU は hardware 正常）。
 
-### 確定した運用解（実機 PASS・2026-07-13）
+### 本番設定（3 run クリーン・2026-07-14）
 
-| 項目 | 設定 |
+| 項目 | 値 |
 |---|---|
-| ch | **save 4ch・display 4ch**（両者は連動し分離不可・§2.2） |
-| frame rate | **16.7 Hz** |
-| 長さ | **20000 frame** |
-| viewport | **残す**（消すな＝§2.3 の罠） |
-| live histogram | **別ウィンドウに分離**（← 決め手） |
-| grab 中 | **window に触らない・設定を変えない** |
+| frame rate | **12.06 Hz**（cycle 82.92 ms） |
+| `pixelBinFactor` | **11** |
+| **`enableScanfieldDisplays`** | **false** ← **正しいノブ** |
+| `stripingEnable` | **true** |
+| `channelSave` | **1 2 3 4**（記録 4ch フル） |
+| zoom | ×3（視野 4.5°・**1.308 µm/px**・FOV 167 µm） |
+| viewport | **残す**（消すな） |
 
-→ **クリーン完走。** 警告（`Frame processing may be too slow`）は出るが
-**overflow なし＝frame 喪失なし**（警告と overflow は別物）。
+**検証**: 3 run クリーン・**警告ゼロ**（20000 frame 完走 1 本＋短 run 2 本）。
 
-### 実測の対比
+### frame rate の天井（実測）
 
-| 条件 | 結果 |
+| 設定 | 結果 |
 |---|---|
-| 4ch・histogram 分離なし | **12000 frame で overflow** |
-| 4ch・**histogram 別ウィンドウ** | **20000 frame 完走** ✅ |
-| 1ch（save も display も 1） | 20000 完走（ただし記録 1ch＝本番要件を満たさない） |
-| viewport を消す | **数 frame で overflow**（毎フレーム例外・§2.3） |
+| **12.06 Hz + bin11** | **警告ゼロ・3 run クリーン** ✅ |
+| 16.7 Hz + bin8 | 完走するが**警告あり**（天井際・余裕ゼロ） |
+| 32 Hz / 64 Hz | **overflow** ❌ |
+
+→ per-frame の MATLAB 処理コストは **frame period 30〜60 ms 相当**にある。
 
 ---
 
@@ -79,28 +80,30 @@ Changelog に「Optimize frame acquired callbacks to eliminate **display and pro
 
 ## 2. 実機で判明した仕様・罠（最重要）
 
-### 2.1 `channelDisplay` は console から set できない（GUI が唯一の経路）
+### 2.1 ★ 正しいノブは `enableScanfieldDisplays`（`channelDisplay` ではない）
+
+```matlab
+hSI.hDisplay.enableScanfieldDisplays = false;   % ← 効く。console set が通る
+hSI.hDisplay.enableScanfieldDisplays            % → 0（必ず読み返して検証）
+```
+**Receive 4ch・Save 4ch のまま、画像描画だけを止められる。**
+property なので **`rigStartup` に書け・`preflight` で assert でき・再現可能**。
+
+### 2.2 `channelDisplay` は console から set できず、Receive に追従する（下げられない）
+
 ```matlab
 hSI.hChannels.channelDisplay = [];   % → 無視される（エラーも出ない）
 hSI.hChannels.channelDisplay = 1;    % → 無視される
 hSI.hChannels.channelDisplay         % → 1 2 3 4 のまま
 ```
-**エラーを出さずに黙って捨てられる。** GUI（CHANNELS ウィンドウ）で操作したときのみ反映。
-→ **set したら必ず読み返して検証する。**
+- **エラーを出さずに黙って捨てられる。** GUI（CHANNELS ウィンドウ）が唯一の経路。
+- CHANNELS の階層は **Receive が上位・Save/Display はそれに追従**。
+  `channelSave=[1 2 3 4]` にすると `channelDisplay` も 4ch に戻る。
+  → **「save 4ch × display 1ch」は作れない**（GUI でも property でも）。
+- **4ch 記録が必須である限り `channelDisplay` は下げられない** → だから `enableScanfieldDisplays` が答え。
 
-> **07-09 版の「`channelDisplay=[] `で overflow 消滅」は、この読み返しを怠った誤結論。**
-> あの時点で描画は一切減っていなかった。以後、`ans` を確認せずに結論を出さない。
-
-### 2.2 `channelSave` と `channelDisplay` は連動する（分離不可）
-```matlab
-% GUI で display=1ch にした状態から
-hSI.hChannels.channelSave = [1 2 3 4];
-hSI.hChannels.channelSave      % 1 2 3 4
-hSI.hChannels.channelDisplay   % 1 2 3 4  ← 1 のはずが引きずられて 4ch に戻る
-```
-**「save 4ch × display 1ch」は作れない**（GUI でも property でも）。
-→ 「記録は 4ch のまま描画だけ減らす」という逃げ道は**存在しない**。
-→ だから **histogram 側を削る**のが唯一の実効策になった。
+> **07-09 版の「`channelDisplay=[]` で overflow 消滅」は、読み返しを怠った誤結論。**
+> あの時点で描画は一切減っていなかった。**set したら必ず `ans` を確認する。**
 
 ### 2.3 【罠】viewport を消してはいけない
 viewport（Channel Display 窓）を消すと `HistogramsGui.updateHistograms` が

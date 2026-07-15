@@ -13,7 +13,7 @@ Supersedes nothing; sibling of `demo_fixedslice_runsheet.md` (now with an animal
 
 **In scope (reversible de-risk):**
 - Same 2-mode scope as the demo: galvo 1 Hz raster + ALS, frame-clock anchored.
-- Injector fires deterministically at **cycle #501** with **saline / vehicle**
+- Injector fires deterministically at a **chosen target cycle** (e.g. #501) with **saline / vehicle**
   (or a dry trigger with no infusion). The point is the *timing mechanism on a
   live prep*, not the tracer.
 - Behavior (treadmill_dir/speed) recorded in the same Data Recorder HDF5.
@@ -35,23 +35,42 @@ Supersedes nothing; sibling of `demo_fixedslice_runsheet.md` (now with an animal
 
 Do these IN ORDER. A red gate stops the session.
 
-### G1 — C1 pixel size (CARRIED PENDING from 2026-06-20)
-- [ ] In ScanImage, set **`objectiveResolution`** to the **calibrated** value
-      (graticule: `objectiveResolution = measured_FOV_um / scan_angle_deg`;
-      back-of-envelope target ~34.4 for FOV 465 µm @ 13.5°).
-  - If it still reads 15 after editing: SI is loading a *different* MDF, or a
-    soft reload — confirm the active config/MDF path shown at SI startup, edit
-    THAT, and **fully restart SI**. Premium 2026 may hold it per-objective in the
-    Objectives manager rather than a bare MDF scalar.
-- [ ] Acquire a 1 Hz raster, then verify:
+### G0 — rig state / overflow guard / UF (2026-07-14)
+Encodes the frame-queue-overflow resolution + injector opt-in. Run the coded gate;
+it asserts intent vs actual and stops on mismatch (`src/matlab/preflight.m`).
+- [ ] SI restarted clean, then `rigStartup()` (or `hSI.startUpScript='rigStartup'`):
+      applies `enableScanfieldDisplays=false` (display off — the overflow fix),
+      `stripingEnable=true`, `logFramesPerFile=Inf`, `recordScannerFeedback=false`.
+      **Each set is read back and verified** (console set can be silently ignored).
+- [ ] Injector is **opt-in**. Using it this session → `injectorEnable()` (registers the
+      3 UF entries; **UF is wiped on every SI restart** and does NOT persist). Not using
+      it → leave UF empty. Either way UF is verified by preflight.
+- [ ] **`preflight(useInjector)`** returns PASS. FAIL cases it catches:
+      UF present/absent vs intent (both directions), armed cycle-period ≠ live
+      (see G3), `enableScanfieldDisplays=true`, objRes mismatch, channelSave≠4ch, not idle.
+- **During grab:** do NOT touch any window or change any setting (UI events preempt the
+  MATLAB main thread → overflow). Do NOT delete the viewport (empty `hSelectedViewport`
+  → per-frame exception in `HistogramsGui` → instant overflow).
+- **Warning ≠ overflow:** `Frame processing may be too slow` alone = no frame loss,
+  continue; `Frame queue overflow` = frames lost, **discard that run**.
+- Production raster (3 runs clean): **12.06 Hz + pixelBinFactor=11 + display off +
+  striping + save 4ch**. 16.7 Hz warns (at the ceiling); 32/64 Hz overflow.
+
+### G1 — C1 pixel size (calibrated; **metadata-derived, no hardcoded expectation**)
+- [ ] Confirm the mounted objective's `objectiveResolution` matches the calibration
+      ledger `objective_calibration.yaml` (25x Olympus = **37.2**, 10x Thorlabs = 44.85).
+      If it reads **15** → uncalibrated (classData shadowing an MDF scalar edit); fix per
+      the C1 SOP (live property is the knob) and fully restart SI.
+- [ ] Acquire a raster, then verify — **µm/px is zoom-dependent, so there is NO fixed
+      expected value**; check X/Y isotropy and that objRes matches, not a constant:
   ```powershell
   python dump_si_metadata.py "<raster>_00001.tif" --json c1_ref_raster.json
-  python -c "import json; d=json.load(open('c1_ref_raster.json')); u=d['imaging_scanfields'][0]['um_per_px_xcheck'][0]; o=d['checks']['objectiveResolution']['value']; print(f'objRes={o} um/px={u:.4f} FOV={u*512:.1f}um'); print('C1 PASS' if abs(u-0.908)<0.05 else 'C1 FAIL')"
+  python -c "import json; d=json.load(open('c1_ref_raster.json')); s=d['imaging_scanfields'][0]; xy=s.get('um_per_px_xy') or s['um_per_px_xcheck']; fov=s.get('fov_um_xy'); o=d['checks']['objectiveResolution']['value']; print(f'objRes={o}  um/px={xy[0]:.4f}/{xy[1]:.4f}  isotropic={s.get(\"isotropic\")}  FOV={fov}')"
   ```
-  **GO when:** `C1 PASS`, FOV ≈ 465 µm. Freeze `c1_ref_raster.json` into the
-  contract; switch figures from `--px-per-um 1.1` to metadata-derived.
-  **If FAIL:** keep `--px-per-um 1.1` for this session's data and flag it
-  (pixel size provisional); do not block the shakedown on it.
+  **GO when:** objRes matches the ledger for the mounted objective AND X/Y isotropic.
+  The zoom sets µm/px (e.g. zoom×3 → 1.308 µm/px, FOV 167 µm; zoom×1 25x → 0.981).
+  **Freeze** the snapshot into the contract. **Figures MUST be metadata-derived**
+  (`--px-per-um` hardcodes — 1.1 / 0.981 / 0.908 — are ALL wrong once zoom changes).
 
 ### G2 — C4 EMI floor (NO animal)
 - [ ] Record **scanner-OFF** (galvo parked) and **scan-ON ALS, no animal** .h5.
@@ -63,11 +82,22 @@ Do these IN ORDER. A red gate stops the session.
   route away from galvo drivers; or notch the scan-synchronous EMI.)
 
 ### G3 — sync / injector arm
-- [ ] `framesPerSlice = Inf` for the ALS sustained grab (Gate①).
-- [ ] DoTask injector on **D3.2**, trig **D2.2** (frame-clock), ~150 ms pulse.
-- [ ] **Dry-fire**: confirm a single clean injector pulse, `n_edges = 1`,
-      lands at **cycle #501** before touching the animal.
-- [ ] `WaveformGenerator 'TrigLegato130-2'` Removed (D3.2 free).
+- [ ] `WaveformGenerator 'TrigLegato130-2'` Removed in Resource Config (D3.2 free).
+- [ ] framesPerSlice: **`Inf` for ALS sustained** (Gate①); **finite N for raster**
+      (e.g. 15000). Both valid — do not force Inf on a raster grab.
+- [ ] `injectorEnable()` done (UF present — wiped on every SI restart).
+- [ ] In `syncControlPanel`: enter the **target cycle # directly** (panel stores N=target−1).
+      **For large N, lower `R (Hz)`** so the buffer stays small
+      (buffer = N × cycle_period × R; N=3000/R=1e5 ≈ 144 MB → **R=2000 ≈ 2.9 MB**).
+- [ ] **Apply & Arm.** Confirm the `[sync] armed … cyc XX.XX ms` line shows the
+      **live cycle period** (i.e. armed at the rate you will actually scan at).
+- [ ] **Do NOT change scan rate after arming.** The buffer delay is baked in *seconds*,
+      so a rate change lands the pulse on a different cycle **with no warning**
+      (2026-07-14: armed at 16.7 Hz then scanned at 12.06 Hz → landed #2202, not #3001).
+      If you must change it: **Apply & Arm again.** The panel's STALE banner now compares
+      cycle period too, and `preflight` asserts armed vs live.
+- [ ] **Dry-fire**: single clean pulse, `n_edges = 1`, lands at the **target cycle**
+      (verify against frame_clock, not just the delay), before touching the animal.
 
 ### G4 — fluidics
 - [ ] Legato130 loaded with **saline / vehicle**, tubing primed, no air.
@@ -94,7 +124,7 @@ Do these IN ORDER. A red gate stops the session.
    - First run only: re-run the G1 dump verify on this raster (confirms the rig
      state, not just a stale file).
 2. **Sustained ALS grab** (`_0000X`) — recorder Auto-Start → scan start →
-   injector auto-fires at cycle #501 → let it run → **stop recorder 2–3 s after
+   injector auto-fires at the target cycle → let it run → **stop recorder 2–3 s after
    the grab**. Behavior records in the same HDF5.
 3. Repeat (2) for N runs. New raster ref if the field moved.
 
@@ -122,12 +152,20 @@ F3 `fig_als_raster_overlay`. **Until G1 PASS this session, pass `--px-per-um 1.1
 
 ## 4. Known issues carried in
 
-- **C1 pixel size** — provisional until G1 PASS on this rig state.
+- **frame queue overflow** — per-frame MATLAB display rendering is the bottleneck
+  (not disk/GPU). Mitigated by G0 (display off + striping + viewport kept). Warning
+  alone ≠ frame loss; overflow = discard the run. See `frame_queue_overflow_analysis.md`.
+- **injector cycle-period staleness** — arming then changing scan rate lands the pulse
+  on the wrong cycle silently. Re-arm after any rate change (G3); preflight asserts it.
+- **C1 pixel size** — closed; **µm/px is zoom-dependent** (no fixed expected value).
+  Figures must be metadata-derived; `--px-per-um` hardcodes are all wrong once zoom changes.
 - **Behavior EMI** — scan-correlated (G2); treat locomotion as provisional until
   the floor is characterized/mitigated. No-animal baseline lives in preflight.
 - **physical_delay_offset_s = null** — tube/pump delay uncalibrated; applied
   downstream only, never folded into t0.
 - **scnnr tail clip** — benign; recorder 2–3 s margin (C3) is the mitigation.
+- **UF not persisted** — wiped on every SI restart; `injectorEnable()` each session,
+  verified by preflight (else injector silently never fires).
 
 ---
 
@@ -144,11 +182,15 @@ disconnected.
 
 | symptom | likely cause | action |
 |---|---|---|
-| inject not at #501 | DoTask N≠500, or arm missed | re-arm, dry-fire, recheck N=target−1 |
+| inject not at target cycle | N≠target−1, arm missed, or **rate changed after arm** | re-arm (Apply & Arm), dry-fire, recheck N=target−1; verify armed cyc = live |
+| inject lands early/late by a fixed factor | armed cycle period ≠ scan rate (buffer baked in seconds) | Apply & Arm at the actual scan rate; preflight/STALE now catches this |
+| `Frame queue overflow` | per-frame display rendering; or window touched / viewport deleted mid-grab | display off (G0), don't touch windows, keep viewport; lower fps/bin if persists |
+| `Frame processing may be too slow` (warning only) | at the per-frame ceiling | no frame loss — continue; lower fps/bin for margin |
+| injector never fires (no `[sync] armed`) | UF wiped by SI restart | `injectorEnable()`; preflight(true) must PASS |
 | no frame_clock cycles | D0.0→AI6 loopback / single-frame ref | expected on the raster ref; ALS grab must show 125 Hz |
 | behavior = pure EMI | scanner pickup (G2) | flag behavior provisional; continue acquisition |
 | recorder tail clip | stopped too early | stop 2–3 s after grab |
-| objectiveResolution = 15 | MDF not applied | fix per G1 note, full SI restart |
+| objectiveResolution = 15 | uncalibrated (classData shadow) | fix per G1 (live property), full SI restart |
 
 ---
 
