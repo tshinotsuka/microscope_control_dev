@@ -53,7 +53,7 @@ def _refine(P, py, px):
     return ry, rx
 
 
-def analyze_channel(X, dwell_s, line_s):
+def analyze_channel(X, dwell_s, line_s, frate=float('nan')):
     """X: (T,H,W) float. Returns dict of signatures."""
     T, H, W = X.shape
     m = X.reshape(T, -1).mean(axis=1)                    # frame mean time series
@@ -121,10 +121,24 @@ def analyze_channel(X, dwell_s, line_s):
     else:
         label = "mixed/weak"
 
+    # --- frame-mean temporal spectrum (what drives CMI): mains aliases to
+    #     |f - round(f/fr)*fr| at the frame rate; a line there = hum via ground.
+    tm = {}
+    if math.isfinite(frate) and frate > 0 and T > 16:
+        md = m - m.mean()
+        Pm_t = np.abs(np.fft.rfft(md)) ** 2
+        fr_t = np.fft.rfftfreq(T, 1.0 / frate)
+        Pm_t[0] = 0
+        k = int(np.argmax(Pm_t))
+        snr_t = Pm_t[k] / (np.median(Pm_t[1:]) + 1e-30)
+        alias = {int(f): abs(f - round(f / frate) * frate) for f in (50.0, 100.0)}
+        match = [f"{f}Hz->{a:.2f}Hz" for f, a in alias.items() if abs(fr_t[k] - a) < 0.1]
+        tm = dict(f_hz=float(fr_t[k]), snr=float(snr_t), alias=alias, match=match)
+
     return dict(label=label, peak_snr=top["snr"], kx=top["kx"], ky=top["ky"],
                 f_beat_hz=top["fx_hz"], f_slow_hz=top["fy_hz"],
                 crawl_cyc_per_frame=top["crawl"], flatness=flatness, cmi=cmi,
-                frame_mean=m, peaks=peaks, line_s=line_s)
+                frame_mean=m, peaks=peaks, line_s=line_s, tmean=tm)
 
 
 def _tag(p, line_s):
@@ -166,6 +180,14 @@ def report(res, nch):
             print(f"  ch{c} #{i+1}: SNR {p['snr']:7.1f}  kx {p['kx']:+.4f} ky {p['ky']:+.4f}  "
                   f"fx {p['fx_hz']/1e3:7.3f} kHz  fy {p['fy_hz']:7.1f} Hz  crawl {p['crawl']:.3f}  "
                   f"{_tag(p, res[c]['line_s'])}")
+    print("-" * 96)
+    print("frame-mean temporal spectrum (drives CMI; mains alias at |50-n*fr|):")
+    for c in range(nch):
+        tm = res[c].get("tmean") or {}
+        if tm:
+            al = " ".join(f"{f}->{a:.2f}" for f, a in tm["alias"].items())
+            hit = "  ** MAINS ALIAS MATCH: " + ", ".join(tm["match"]) if tm["match"] else ""
+            print(f"  ch{c}: peak {tm['f_hz']:6.3f} Hz  SNR {tm['snr']:7.1f}   (alias {al}){hit}")
     print("-" * 96)
     M = np.stack([res[c]["frame_mean"] for c in range(nch)])
     C = np.corrcoef(M)
@@ -224,7 +246,8 @@ def selftest():
     ch2 = base + 8 * np.sin(2 * math.pi * (kx2 * x + 0.20 * t)) + shot()
     ch3 = base * (1 + 0.10 * np.sin(2 * math.pi * t / 40.0)) + shot()   # global drift
     frames = [ch0, ch1, ch2, ch3]
-    res = {c: analyze_channel(frames[c], dwell, line) for c in range(4)}
+    frate = 1.0 / (H * line)
+    res = {c: analyze_channel(frames[c], dwell, line, frate) for c in range(4)}
     report(res, 4)
     exp = ["STRIPE", "GRAIN", "STRIPE", "DRIFT"]
     got = [res[c]["label"] for c in range(4)]
@@ -262,7 +285,7 @@ def main():
             cyc = fm / frate
             lock = "  <- integer: mains would appear FRAME-LOCKED (crawl~0)" if abs(cyc - round(cyc)) < 0.03 else ""
             print(f"  mains {int(fm):>3} Hz = {cyc:.3f} cycles/frame{lock}")
-    res = {c: analyze_channel(frames[c], dwell, line) for c in range(a.nch)}
+    res = {c: analyze_channel(frames[c], dwell, line, frate) for c in range(a.nch)}
     report(res, a.nch)
 
 
