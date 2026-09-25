@@ -138,26 +138,38 @@ def analyze_channel(X, dwell_s, line_s, frate=float('nan')):
     return dict(label=label, peak_snr=top["snr"], kx=top["kx"], ky=top["ky"],
                 f_beat_hz=top["fx_hz"], f_slow_hz=top["fy_hz"],
                 crawl_cyc_per_frame=top["crawl"], flatness=flatness, cmi=cmi,
-                frame_mean=m, peaks=peaks, line_s=line_s, tmean=tm)
+                frame_mean=m, peaks=peaks, line_s=line_s, tmean=tm, H=H, frate=frate)
 
 
-def _tag(p, line_s):
-    """Human hints for a peak: line-rate harmonic / bidi mirror / mains band."""
+def _tag(p, line_s, H=None, frate=float("nan")):
+    """Hints: line-rate harmonic / bidi mirror / frame-locked harmonic / mains (crawl-consistent)."""
     tags = []
+    fixed = math.isfinite(p["crawl"]) and p["crawl"] < 0.01
     if line_s:
         lr = 1.0 / line_s
-        fixed = math.isfinite(p["crawl"]) and p["crawl"] < 0.01
         if p["fx_hz"] > 0 and fixed:
             r = p["fx_hz"] / lr
             if abs(r - round(r)) < 0.12 and round(r) >= 1:
                 tags.append(f"~{int(round(r))}x line-rate")
         if abs(abs(p["ky"]) - 0.5) < 0.02:
             tags.append("bidi-mirror(line-sync)")
-        for fm in (50.0, 100.0, 60.0, 120.0):
-            if p["fy_hz"] > 0 and abs(p["fy_hz"] - fm) / fm < 0.10 and abs(p["kx"]) < 0.01:
-                tags.append(f"~{int(fm)}Hz band(mains?)")
+    across = abs(p["kx"]) < 0.01 and H
+    if across:
+        ncyc = abs(p["ky"]) * H                                   # cycles per frame
+        mains_hit = False
+        if math.isfinite(frate) and frate > 0:
+            for fm in (50.0, 60.0, 100.0, 120.0):
+                exp_cyc = fm * (H * line_s) if line_s else float("nan")   # cycles over imaged lines
+                frac = (fm / frate) % 1.0
+                exp_crawl = min(frac, 1.0 - frac)
+                if abs(ncyc - exp_cyc) < 0.6 and math.isfinite(p["crawl"]) \
+                        and abs(p["crawl"] - exp_crawl) < 0.05:
+                    tags.append(f"MAINS {int(fm)}Hz (crawl {p['crawl']:.2f}~{exp_crawl:.2f})")
+                    mains_hit = True
+        if not mains_hit and fixed and abs(ncyc - round(ncyc)) < 0.15:
+            tags.append(f"{int(round(ncyc))}cyc/frame frame-locked")
     if math.isfinite(p["crawl"]):
-        tags.append("fixed" if p["crawl"] < 0.005 else "crawl")
+        tags.append("fixed" if fixed else "crawl")
     return " ".join(tags)
 
 
@@ -179,7 +191,7 @@ def report(res, nch):
                 continue
             print(f"  ch{c} #{i+1}: SNR {p['snr']:7.1f}  kx {p['kx']:+.4f} ky {p['ky']:+.4f}  "
                   f"fx {p['fx_hz']/1e3:7.3f} kHz  fy {p['fy_hz']:7.1f} Hz  crawl {p['crawl']:.3f}  "
-                  f"{_tag(p, res[c]['line_s'])}")
+                  f"{_tag(p, res[c]['line_s'], res[c].get('H'), res[c].get('frate', float('nan')))}")
     print("-" * 96)
     print("frame-mean temporal spectrum (drives CMI; mains alias at |50-n*fr|):")
     for c in range(nch):
@@ -190,8 +202,10 @@ def report(res, nch):
             print(f"  ch{c}: peak {tm['f_hz']:6.3f} Hz  SNR {tm['snr']:7.1f}   (alias {al}){hit}")
     print("-" * 96)
     M = np.stack([res[c]["frame_mean"] for c in range(nch)])
+    t = np.arange(M.shape[1])
+    M = np.stack([m - np.polyval(np.polyfit(t, m, 1), t) for m in M])   # linear detrend
     C = np.corrcoef(M)
-    print("frame-mean cross-correlation (common-source test; ~0 = independent):")
+    print("frame-mean cross-correlation, DETRENDED (common-source test; ~0 = independent):")
     for c in range(nch):
         print("   " + " ".join(f"{C[c, j]:6.2f}" for j in range(nch)))
     beats = {c: res[c]["f_beat_hz"] for c in range(nch)
