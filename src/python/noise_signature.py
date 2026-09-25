@@ -31,60 +31,88 @@ FLAT_GRAIN = 0.6      # spectral flatness (0..1)  -> grain if above and no strip
 
 
 # ----------------------------------------------------------------- analysis
+NPEAK = 3
+
+
+def _refine(P, py, px):
+    """3-point parabolic sub-bin refinement on log power, both axes."""
+    H, W = P.shape
+    ry, rx = float(py), float(px)
+    if 0 < px < W - 1:
+        l, c, r = (math.log(P[py, px-1] + 1e-30), math.log(P[py, px] + 1e-30),
+                   math.log(P[py, px+1] + 1e-30))
+        den = l - 2*c + r
+        if den < 0:
+            rx = px + 0.5*(l - r)/den
+    if 0 < py < H - 1:
+        l, c, r = (math.log(P[py-1, px] + 1e-30), math.log(P[py, px] + 1e-30),
+                   math.log(P[py+1, px] + 1e-30))
+        den = l - 2*c + r
+        if den < 0:
+            ry = py + 0.5*(l - r)/den
+    return ry, rx
+
+
 def analyze_channel(X, dwell_s, line_s):
     """X: (T,H,W) float. Returns dict of signatures."""
     T, H, W = X.shape
     m = X.reshape(T, -1).mean(axis=1)                    # frame mean time series
-    R = X - X.mean(axis=0, keepdims=True)                # remove static structure
+
+    # multiplicative common-mode (gain/laser/physiology) is removed BEFORE the
+    # spatial analysis, otherwise drift x image-structure leaks into the residual
+    # and masquerades as a stripe. Drift itself is quantified by CMI below.
+    mbar = m.mean()
+    if mbar > 0 and m.min() > 0.2*mbar:
+        Xn = X * (mbar / m)[:, None, None]
+    else:                                                # dark/near-zero channel
+        Xn = X
+    R = Xn - Xn.mean(axis=0, keepdims=True)              # remove static structure
 
     # --- spatial spectrum of the residual (avg over frames) ---
-    F = np.fft.fft2(R, axes=(1, 2))
+    F = np.fft.fftshift(np.fft.fft2(R, axes=(1, 2)), axes=(1, 2))
     P = (np.abs(F) ** 2).mean(axis=0)
-    P = np.fft.fftshift(P)
     cy, cx = H // 2, W // 2
-    mask = np.ones_like(P, bool)
-    mask[cy - 2:cy + 3, cx - 2:cx + 3] = False           # blank DC neighbourhood
-    Pm = P[mask]
-    peak_idx = np.argmax(np.where(mask, P, -np.inf))
-    py, px = np.unravel_index(peak_idx, P.shape)
-    peak = P[py, px]
-    med = np.median(Pm)
-    peak_snr = peak / med if med > 0 else np.inf
-    # sub-bin refinement along the fast axis (3-point parabola on log power);
-    # the FFT bin is 1/W cycles/px, too coarse for a clean 2f ratio test
-    px_ref = float(px)
-    if 0 < px < W - 1:
-        l, c, r = (math.log(P[py, px - 1] + 1e-30), math.log(peak + 1e-30),
-                   math.log(P[py, px + 1] + 1e-30))
-        den = l - 2 * c + r
-        if den < 0:
-            px_ref = px + 0.5 * (l - r) / den
-    kx = (px_ref - cx) / W                                # cycles / px (fast axis)
-    ky = (py - cy) / H                                    # cycles / line (slow axis)
-    # spectral flatness on off-DC region
-    logP = np.log(Pm + 1e-30)
-    flatness = math.exp(logP.mean()) / (Pm.mean() + 1e-30)
+    work = P.copy()
+    work[cy, cx] = -np.inf                               # DC only (frame-mean term)
+    valid = np.isfinite(work)
+    med = np.median(P[valid])
+    logP = np.log(P[valid] + 1e-30)
+    flatness = math.exp(logP.mean()) / (P[valid].mean() + 1e-30)
 
-    # --- beat frequency implied by the stripe (fast axis) ---
-    f_beat = abs(kx) / dwell_s if dwell_s else float("nan")
-    f_slow = abs(ky) / line_s if line_s else float("nan")
-
-    # --- crawl: phase advance of the peak coefficient per frame ---
-    Fs = np.fft.fftshift(F, axes=(1, 2))
-    coef = Fs[:, py, px]
-    if T > 2 and np.all(np.abs(coef) > 0):
-        dphi = np.angle(coef[1:] * np.conj(coef[:-1]))
-        crawl = abs(float(np.median(dphi))) / (2 * math.pi)   # |cycles / frame| (direction not diagnostic)
-    else:
-        crawl = float("nan")
+    peaks = []
+    for _ in range(NPEAK):
+        idx = np.argmax(work)
+        py, px = np.unravel_index(idx, P.shape)
+        pk = P[py, px]
+        if not np.isfinite(work[py, px]) or pk <= 0:
+            break
+        ry, rx = _refine(P, py, px)
+        kx = (rx - cx) / W                                # cycles/px   (fast axis)
+        ky = (ry - cy) / H                                # cycles/line (slow axis)
+        coef = F[:, py, px]
+        if T > 2 and np.all(np.abs(coef) > 0):
+            dphi = np.angle(coef[1:] * np.conj(coef[:-1]))
+            crawl = abs(float(np.median(dphi))) / (2*math.pi)
+        else:
+            crawl = float("nan")
+        peaks.append(dict(snr=pk/med if med > 0 else np.inf, kx=kx, ky=ky,
+                          fx_hz=abs(kx)/dwell_s if dwell_s else float("nan"),
+                          fy_hz=abs(ky)/line_s if line_s else float("nan"),
+                          crawl=crawl))
+        # blank this peak and its conjugate (+-2 bins)
+        for (yy, xx) in ((py, px), (2*cy - py, 2*cx - px)):
+            y0, y1 = max(0, yy-2), min(H, yy+3)
+            x0, x1 = max(0, xx-2), min(W, xx+3)
+            work[y0:y1, x0:x1] = -np.inf
+    top = peaks[0] if peaks else dict(snr=0, kx=0, ky=0, fx_hz=0, fy_hz=0, crawl=float("nan"))
 
     # --- common-mode (drift) index ---
-    var_pix = R.var(axis=0).mean()                        # mean per-pixel temporal var
-    white_expect = var_pix / (H * W)                      # frame-mean var if white
+    Rraw = X - X.mean(axis=0, keepdims=True)
+    var_pix = Rraw.var(axis=0).mean()
+    white_expect = var_pix / (H * W)
     cmi = m.var() / white_expect if white_expect > 0 else np.inf
 
-    # --- classify ---
-    if peak_snr >= STRIPE_SNR:
+    if top["snr"] >= STRIPE_SNR:
         label = "STRIPE"
     elif cmi >= CMI_DRIFT:
         label = "DRIFT"
@@ -93,38 +121,66 @@ def analyze_channel(X, dwell_s, line_s):
     else:
         label = "mixed/weak"
 
-    return dict(label=label, peak_snr=peak_snr, kx=kx, ky=ky, f_beat_hz=f_beat,
-                f_slow_hz=f_slow, crawl_cyc_per_frame=crawl, flatness=flatness,
-                cmi=cmi, frame_mean=m)
+    return dict(label=label, peak_snr=top["snr"], kx=top["kx"], ky=top["ky"],
+                f_beat_hz=top["fx_hz"], f_slow_hz=top["fy_hz"],
+                crawl_cyc_per_frame=top["crawl"], flatness=flatness, cmi=cmi,
+                frame_mean=m, peaks=peaks, line_s=line_s)
+
+
+def _tag(p, line_s):
+    """Human hints for a peak: line-rate harmonic / bidi mirror / mains band."""
+    tags = []
+    if line_s:
+        lr = 1.0 / line_s
+        if p["fx_hz"] > 0:
+            r = p["fx_hz"] / lr
+            if abs(r - round(r)) < 0.12 and round(r) >= 1:
+                tags.append(f"~{int(round(r))}x line-rate")
+        if abs(abs(p["ky"]) - 0.5) < 0.02:
+            tags.append("bidi-mirror(line-sync)")
+        for fm in (50.0, 100.0, 60.0, 120.0):
+            if p["fy_hz"] > 0 and abs(p["fy_hz"] - fm) / fm < 0.10 and abs(p["kx"]) < 0.01:
+                tags.append(f"~{int(fm)}Hz band(mains?)")
+    if math.isfinite(p["crawl"]):
+        tags.append("fixed" if p["crawl"] < 0.005 else "crawl")
+    return " ".join(tags)
 
 
 def report(res, nch):
-    print("=" * 78)
-    print(f"{'ch':>3} {'label':<10} {'peakSNR':>8} {'kx[c/px]':>9} {'beat[kHz]':>10} "
-          f"{'crawl[c/fr]':>11} {'flat':>5} {'CMI':>7}")
-    print("-" * 78)
+    print("=" * 96)
+    print(f"{'ch':>3} {'label':<10} {'peakSNR':>8} {'kx[c/px]':>9} {'ky[c/ln]':>9} "
+          f"{'fx[kHz]':>8} {'fy[Hz]':>8} {'crawl':>7} {'flat':>5} {'CMI':>8}")
+    print("-" * 96)
     for c in range(nch):
         r = res[c]
-        print(f"{c:>3} {r['label']:<10} {r['peak_snr']:>8.1f} {r['kx']:>9.4f} "
-              f"{r['f_beat_hz']/1e3:>10.2f} {r['crawl_cyc_per_frame']:>11.4f} "
-              f"{r['flatness']:>5.2f} {r['cmi']:>7.1f}")
-    print("-" * 78)
-    # cross-channel common-source test
+        print(f"{c:>3} {r['label']:<10} {r['peak_snr']:>8.1f} {r['kx']:>9.4f} {r['ky']:>9.4f} "
+              f"{r['f_beat_hz']/1e3:>8.2f} {r['f_slow_hz']:>8.1f} {r['crawl_cyc_per_frame']:>7.3f} "
+              f"{r['flatness']:>5.2f} {r['cmi']:>8.1f}")
+    print("-" * 96)
+    print("top peaks per channel  (fx = along-line freq via dwell; fy = across-line freq via line period)")
+    for c in range(nch):
+        for i, p in enumerate(res[c]["peaks"]):
+            if p["snr"] < 5:
+                continue
+            print(f"  ch{c} #{i+1}: SNR {p['snr']:7.1f}  kx {p['kx']:+.4f} ky {p['ky']:+.4f}  "
+                  f"fx {p['fx_hz']/1e3:7.3f} kHz  fy {p['fy_hz']:7.1f} Hz  crawl {p['crawl']:.3f}  "
+                  f"{_tag(p, res[c]['line_s'])}")
+    print("-" * 96)
     M = np.stack([res[c]["frame_mean"] for c in range(nch)])
     C = np.corrcoef(M)
     print("frame-mean cross-correlation (common-source test; ~0 = independent):")
     for c in range(nch):
         print("   " + " ".join(f"{C[c, j]:6.2f}" for j in range(nch)))
-    # 2f test between stripe channels
-    beats = {c: res[c]["f_beat_hz"] for c in range(nch) if res[c]["label"] == "STRIPE"}
+    beats = {c: res[c]["f_beat_hz"] for c in range(nch)
+             if res[c]["label"] == "STRIPE" and res[c]["f_beat_hz"] > 100}
     if len(beats) >= 2:
         cs = sorted(beats)
-        print("stripe beat ratios (2.0 => 2f feedthrough on the higher one):")
+        print("along-line beat ratios (2.0 => 2f feedthrough on the higher one):")
         for i in cs:
             for j in cs:
-                if j > i and beats[i] > 0:
+                if j > i:
                     print(f"   ch{j}/ch{i} = {beats[j]/beats[i]:.2f}")
-    print("=" * 78)
+    print("=" * 96)
 
 
 # ----------------------------------------------------------------- loading
