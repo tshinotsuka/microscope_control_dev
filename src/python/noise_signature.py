@@ -43,13 +43,13 @@ def _refine(P, py, px):
                    math.log(P[py, px+1] + 1e-30))
         den = l - 2*c + r
         if den < 0:
-            rx = px + 0.5*(l - r)/den
+            rx = px + max(-0.5, min(0.5, 0.5*(l - r)/den))
     if 0 < py < H - 1:
         l, c, r = (math.log(P[py-1, px] + 1e-30), math.log(P[py, px] + 1e-30),
                    math.log(P[py+1, px] + 1e-30))
         den = l - 2*c + r
         if den < 0:
-            ry = py + 0.5*(l - r)/den
+            ry = py + max(-0.5, min(0.5, 0.5*(l - r)/den))
     return ry, rx
 
 
@@ -132,7 +132,8 @@ def _tag(p, line_s):
     tags = []
     if line_s:
         lr = 1.0 / line_s
-        if p["fx_hz"] > 0:
+        fixed = math.isfinite(p["crawl"]) and p["crawl"] < 0.01
+        if p["fx_hz"] > 0 and fixed:
             r = p["fx_hz"] / lr
             if abs(r - round(r)) < 0.12 and round(r) >= 1:
                 tags.append(f"~{int(round(r))}x line-rate")
@@ -191,8 +192,10 @@ def load_tif(path, nch, max_frames):
         n = min(n, max_frames * nch) if max_frames else n
         pages = tf.asarray(key=range(n)).astype(np.float64)
         dwell = line = None
+        frate = float("nan")
         try:
             fd = (tf.scanimage_metadata or {}).get("FrameData", {})
+            frate = float(fd.get("SI.hRoiManager.scanFrameRate", np.nan))
             dwell = float(fd.get("SI.hScan2D.scanPixelTimeMean", np.nan))
             line = float(fd.get("SI.hRoiManager.linePeriod", np.nan))
             if not math.isfinite(dwell):
@@ -202,7 +205,7 @@ def load_tif(path, nch, max_frames):
         except Exception:
             pass
     frames = [pages[c::nch] for c in range(nch)]
-    return frames, dwell, line
+    return frames, dwell, line, frate
 
 
 # ----------------------------------------------------------------- selftest
@@ -246,13 +249,19 @@ def main():
         sys.exit(selftest())
     if not a.tif:
         ap.error("tif required (or --selftest)")
-    frames, dwell, line = load_tif(a.tif, a.nch, a.max_frames)
+    frames, dwell, line, frate = load_tif(a.tif, a.nch, a.max_frames)
     if a.dwell_us:
         dwell = a.dwell_us * 1e-6
     if a.line_us:
         line = a.line_us * 1e-6
     print(f"file {a.tif}\nframes/ch {frames[0].shape[0]}  shape {frames[0].shape[1:]}  "
-          f"dwell {dwell*1e6 if dwell else float('nan'):.3f} us  line {line*1e6 if line else float('nan'):.1f} us")
+          f"dwell {dwell*1e6 if dwell else float('nan'):.3f} us  line {line*1e6 if line else float('nan'):.1f} us  "
+          f"frame {frate:.3f} Hz")
+    if math.isfinite(frate) and frate > 0:
+        for fm in (50.0, 100.0):
+            cyc = fm / frate
+            lock = "  <- integer: mains would appear FRAME-LOCKED (crawl~0)" if abs(cyc - round(cyc)) < 0.03 else ""
+            print(f"  mains {int(fm):>3} Hz = {cyc:.3f} cycles/frame{lock}")
     res = {c: analyze_channel(frames[c], dwell, line) for c in range(a.nch)}
     report(res, a.nch)
 
