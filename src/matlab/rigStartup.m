@@ -15,34 +15,39 @@ function rigStartup()
 %   enableScanfieldDisplays=false が「正しいノブ」。channelDisplay ではない
 %   （channelDisplay は Receive 追従で下げられず、console set も黙って無視される）。
 % =========================================================================
-    hSI = evalin('base', 'hSI');
+hSI = evalin('base', 'hSI');
 
-    % --- 描画: per-frame の MATLAB 処理律速を外す（overflow 対策の本丸）--------
-    hSI.hDisplay.enableScanfieldDisplays = false;   % 画像描画 off（記録は不変）
-    hSI.hScan2D.stripingEnable           = true;    % 帯単位更新（scene 張り替え減）
+% --- 描画: per-frame の MATLAB 処理律速を外す（overflow 対策の本丸）--------
+hSI.hDisplay.enableScanfieldDisplays = false;   % 画像描画 off（記録は不変）
+isLinear = strcmp(hSI.hScan2D.scanMode, 'linear');   % striping は galvo-galvo だけ
+if isLinear
+    hSI.hScan2D.stripingEnable       = true;    % 帯単位更新（scene 張り替え減）
+end
 
-    % --- logging: per-frame の file open/close を無くす -----------------------
-    hSI.hScan2D.logFramesPerFile = Inf;
+% --- logging: per-frame の file open/close を無くす -----------------------
+hSI.hScan2D.logFramesPerFile = Inf;
 
-    % --- raster: scanner feedback は不要（ALS 用）-----------------------------
-    hSI.hScan2D.recordScannerFeedback = false;
+% --- raster: scanner feedback は不要（ALS 用）-----------------------------
+hSI.hScan2D.recordScannerFeedback = false;
 
-    % --- read-back verify（今日の最大の教訓: set は黙って無視されることがある）--
-    i_verify('enableScanfieldDisplays', hSI.hDisplay.enableScanfieldDisplays, false);
-    i_verify('stripingEnable',          hSI.hScan2D.stripingEnable,           true);
-    i_verify('logFramesPerFile',        hSI.hScan2D.logFramesPerFile,         Inf);
-    i_verify('recordScannerFeedback',   hSI.hScan2D.recordScannerFeedback,    false);
+% --- read-back verify（今日の最大の教訓: set は黙って無視されることがある）--
+i_verify('enableScanfieldDisplays', hSI.hDisplay.enableScanfieldDisplays, false);
+if isLinear
+    i_verify('stripingEnable',      hSI.hScan2D.stripingEnable,           true);
+end
+i_verify('logFramesPerFile',        hSI.hScan2D.logFramesPerFile,         Inf);
+i_verify('recordScannerFeedback',   hSI.hScan2D.recordScannerFeedback,    false);
 
-    fprintf(['[rigStartup] baseline applied (injector NOT enabled).\n' ...
-             '             injector を使う日は injectorEnable() を実行。\n' ...
-             '             grab 前に必ず preflight(useInjector) を通すこと。\n']);
+fprintf(['[rigStartup] baseline applied (injector NOT enabled).\n' ...
+    '             injector を使う日は injectorEnable() を実行。\n' ...
+    '             grab 前に必ず preflight(useInjector) を通すこと。\n']);
 end
 
 % =========================================================================
 function i_verify(name, actual, expected)
 % set が反映されたかを必ず読み返して検証する。
-    if ~isequal(actual, expected)
-        error('[rigStartup] %s = %s (expected %s) — set が反映されていない', ...
-              name, mat2str(actual), mat2str(expected));
-    end
+if ~isequal(actual, expected)
+    error('[rigStartup] %s = %s (expected %s) — set が反映されていない', ...
+        name, mat2str(actual), mat2str(expected));
+end
 end
