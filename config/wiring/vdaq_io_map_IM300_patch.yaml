@@ -1,0 +1,53 @@
+# ============================================================================
+# PATCH for config/wiring/vdaq_io_map.yaml  — Narishige IM-300 (D3.3 / AI9)
+# 2026-09-04.  status: proposed  (-> confirmed only after im300_probe + >=3
+# runs with invariant landing cycle == IM-300 mini-gate PASS)
+#
+# Apply by hand: insert the two blocks below, then EDIT free_ports (bottom).
+# The Legato chain (D3.2 / AI7) is UNCHANGED — gate (2) stays closed.
+# ============================================================================
+
+
+# ---- 1) INSERT after the existing injector_* block -------------------------
+
+# ---- IM-300 trigger chain (air puff + injection share ONE line; 2026-09-04) ----
+# Narishige IM-300 external input = TTL NEGATIVE LOGIC (footswitch-equivalent:
+# the falling edge fires it). Therefore this line IDLES HIGH and pulses LOW —
+# the INVERSE of the Legato line on D3.2. Air puff vs injection is selected on
+# the IM-300 front panel (pressure / duration / mode); vDAQ only decides WHEN,
+# so a single line serves both event types.
+im300_trigger:  { port: D3.3, dir: out, role: "self-built DoTask TTL out, ACTIVE-LOW (acqModeStart UF syncArmStartIM v1)", status: proposed,
+                  start_trigger: "/vDAQ0/D2.2 (rising) = frame clock loopback (SHARED with the Legato v4 DoTask)",
+                  note: "D3=Outputs Only. idle=HIGH, fire=LOW. Buffer = [ones(lead); zeros(pulse); ones(tail)] so the LEADING HIGH samples encode the delay (N x cycle_period x R) — inverse of the v4 leading zeros. N = target_cycle - 1 (same convention as v4). Separate task from D3.2 ON PURPOSE: keeps gate (2) closed. Minimum LOW width the IM-300 latches is UNVERIFIED — hunt it with im300_probe('fire', width)." }
+im300_monitor:  { port: AI9,  dir: in,  role: "IM-300 TTL -> Data Recorder 'IM300_TTL' (t0 for puff/injection events)", status: proposed,
+                  note: "Same loopback pattern as D3.2->AI7 for the Legato: record the line that ACTUALLY fired, not the intent. Idle level on this channel is HIGH (~5 V) and the EVENT is a downward pulse — analysis must detect FALLING edges here, opposite to AI7." }
+
+
+# ---- 2) INSERT into the digital_out list -----------------------------------
+
+  - line: "D3.3"
+    name: "im300_trigger"
+    device: "self-built DoTask 'imTrig' (dabs.vidrio.ddi.rdi.DoTask)"
+    role: "frame_triggered_out"
+    status: proposed
+    driver: "DoTask finite single-shot (FPGA timing), ACTIVE-LOW. Start Trigger=/vDAQ0/D2.2 (rising). syncArmStartIM v1 configures/starts at acqModeStart only — no per-frame callback (sync_architecture.md rule 1)."
+    note: "Narishige IM-300 (bolus injection AND air puff — same output, mode set on the front panel). idle HIGH / fire LOW. T-split: IM-300 external input + AI9 (Data Recorder). Teardown drives HIGH, never LOW, and never tristates (a floating line can read LOW = spurious fire)."
+
+
+# ---- 3) EDIT free_ports (D3.3 and AI9 are now taken) -----------------------
+#
+#  analog_in:           "AI10-AI11 (+ AI2/AI3 if unused)"       # was: AI9-AI11
+#  digital_out_capable: "D0.1-D0.7 / D1.x / D3.4-D3.7"          # was: D3.3-D3.7
+#                        (D3.2=Legato, D3.3=IM-300 in use)
+#
+# Also add to low_speed_ai.signals so the Data Recorder run-config is explicit:
+#    - {port: "AI9", name: "IM300_TTL", range_v: [0, 5], role: "event", status: proposed,
+#       note: "IM-300 trigger loopback. IDLE HIGH, event = FALLING edge (active-low device)."}
+
+
+# ---- 4) provenance: append ------------------------------------------------
+# "2026-09-04 IM-300 (D3.3 out / AI9 monitor) added as an INDEPENDENT active-low
+#  DoTask, sharing the D2.2 frame-clock start trigger with the Legato v4 task.
+#  Legato path untouched (gate 2 remains closed). status=proposed until
+#  im300_probe confirms polarity + minimum pulse width AND >=3 ALS runs show an
+#  invariant landing cycle."
