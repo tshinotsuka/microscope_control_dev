@@ -95,10 +95,12 @@ def analyze_channel(X, dwell_s, line_s, frate=float('nan')):
             crawl = abs(float(np.median(dphi))) / (2*math.pi)
         else:
             crawl = float("nan")
+        # A*cos(...) -> two bins of |F|=A*H*W/2  =>  A = 2*sqrt(P)/(H*W)  [ADC counts]
+        amp = 2.0*math.sqrt(pk)/(H*W)
         peaks.append(dict(snr=pk/med if med > 0 else np.inf, kx=kx, ky=ky,
                           fx_hz=abs(kx)/dwell_s if dwell_s else float("nan"),
                           fy_hz=abs(ky)/line_s if line_s else float("nan"),
-                          crawl=crawl))
+                          crawl=crawl, amp=amp, bin=(int(py), int(px))))
         # blank this peak and its conjugate (+-2 bins)
         for (yy, xx) in ((py, px), (2*cy - py, 2*cx - px)):
             y0, y1 = max(0, yy-2), min(H, yy+3)
@@ -109,6 +111,7 @@ def analyze_channel(X, dwell_s, line_s, frate=float('nan')):
     # --- common-mode (drift) index ---
     Rraw = X - X.mean(axis=0, keepdims=True)
     var_pix = Rraw.var(axis=0).mean()
+    noise_rms = math.sqrt(var_pix)
     white_expect = var_pix / (H * W)
     cmi = m.var() / white_expect if white_expect > 0 else np.inf
 
@@ -138,7 +141,8 @@ def analyze_channel(X, dwell_s, line_s, frate=float('nan')):
     return dict(label=label, peak_snr=top["snr"], kx=top["kx"], ky=top["ky"],
                 f_beat_hz=top["fx_hz"], f_slow_hz=top["fy_hz"],
                 crawl_cyc_per_frame=top["crawl"], flatness=flatness, cmi=cmi,
-                frame_mean=m, peaks=peaks, line_s=line_s, tmean=tm, H=H, frate=frate)
+                frame_mean=m, peaks=peaks, line_s=line_s, tmean=tm, H=H, frate=frate,
+                noise_rms=noise_rms, P=P, mean_level=float(mbar))
 
 
 def _tag(p, line_s, H=None, frate=float("nan")):
@@ -189,9 +193,28 @@ def report(res, nch):
         for i, p in enumerate(res[c]["peaks"]):
             if p["snr"] < 5:
                 continue
-            print(f"  ch{c} #{i+1}: SNR {p['snr']:7.1f}  kx {p['kx']:+.4f} ky {p['ky']:+.4f}  "
+            print(f"  ch{c} #{i+1}: SNR {p['snr']:7.1f}  amp {p['amp']:7.2f} cts  kx {p['kx']:+.4f} ky {p['ky']:+.4f}  "
                   f"fx {p['fx_hz']/1e3:7.3f} kHz  fy {p['fy_hz']:7.1f} Hz  crawl {p['crawl']:.3f}  "
                   f"{_tag(p, res[c]['line_s'], res[c].get('H'), res[c].get('frate', float('nan')))}")
+    print("-" * 96)
+    print("per-channel level: mean [cts]   noise RMS per pixel [cts]   (SNR above is RELATIVE to this floor)")
+    for c in range(nch):
+        print(f"  ch{c}: mean {res[c]['mean_level']:9.2f}   noise {res[c]['noise_rms']:8.2f}")
+    # cross-channel ABSOLUTE probe: amplitude at the reference channel's top fixed peak bins
+    ref = max(range(nch), key=lambda c: res[c]['peak_snr'])
+    probe = [p for p in res[ref]['peaks'] if p['snr'] >= 20][:3]
+    if probe:
+        print(f"cross-channel ABSOLUTE amplitude at ch{ref}'s peak bins [cts] (same pickup on other ch?):")
+        hdr = "  " + "".join(f"{'ch'+str(c):>10}" for c in range(nch))
+        print(hdr)
+        for i, p in enumerate(probe):
+            py, px = p['bin']
+            row = f"  #{i+1} (fx {p['fx_hz']/1e3:.2f} kHz):"
+            vals = []
+            for c in range(nch):
+                Pc = res[c]['P']; Hc, Wc = Pc.shape
+                vals.append(2.0*math.sqrt(Pc[py, px])/(Hc*Wc))
+            print(f"{row:<28}" + "".join(f"{v:10.2f}" for v in vals))
     print("-" * 96)
     print("frame-mean temporal spectrum (drives CMI; mains alias at |50-n*fr|):")
     for c in range(nch):
@@ -218,6 +241,48 @@ def report(res, nch):
                 if j > i:
                     print(f"   ch{j}/ch{i} = {beats[j]/beats[i]:.2f}")
     print("=" * 96)
+
+
+def probe_freq(res, frames, nch, f_hz, dwell_s, frate=float("nan")):
+    """Candidates near along-line frequency f (kx = f*dwell, +-1 bin, any ky), with crawl.
+    Scan-locked (fixed) candidates are listed but NOT counted as PRESENT: an asynchronous
+    source (laser/EOM/shutter beat) must crawl unless it happens to be frame-commensurate."""
+    print(f"PROBE {f_hz:.1f} Hz  (kx = {f_hz*dwell_s:.5f} c/px, bin {f_hz*dwell_s*res[0]['P'].shape[1]:.2f})")
+    for c in range(nch):
+        P = res[c]["P"]; H, W = P.shape
+        cy, cx = H // 2, W // 2
+        kb = f_hz * dwell_s * W
+        X = frames[c]
+        m = X.reshape(X.shape[0], -1).mean(axis=1); mbar = m.mean()
+        Xn = X*(mbar/m)[:, None, None] if (mbar > 0 and m.min() > 0.2*mbar) else X
+        R = Xn - Xn.mean(axis=0, keepdims=True)
+        F = np.fft.fftshift(np.fft.fft2(R, axes=(1, 2)), axes=(1, 2))
+        floor = 2.0*res[c]["noise_rms"]/math.sqrt(H*W)
+        cands = []
+        for sgn in (+1, -1):
+            for d in (-1, 0, 1):
+                px = int(round(cx + sgn*kb)) + d
+                if not (0 <= px < W) or px == cx:
+                    continue
+                col = P[:, px]
+                for py in np.argsort(col)[::-1][:4]:
+                    amp = 2.0*math.sqrt(P[py, px])/(H*W)
+                    if amp < 2*floor:
+                        continue
+                    coef = F[:, py, px]
+                    crawl = abs(float(np.median(np.angle(coef[1:]*np.conj(coef[:-1])))))/(2*math.pi) \
+                            if np.all(np.abs(coef) > 0) else float("nan")
+                    cands.append((amp, (px-cx)/W, (py-cy)/H, crawl))
+        cands.sort(reverse=True)
+        present = [k for k in cands if k[0] > 3*floor and math.isfinite(k[3]) and k[3] > 0.02]
+        tag = "   <-- PRESENT (crawling)" if present else ""
+        print(f"  ch{c}: white floor ~{floor:5.2f} cts{tag}")
+        for amp, kx, ky, crawl in cands[:5]:
+            kind = "fixed/scan-locked" if crawl < 0.01 else "CRAWL"
+            print(f"       amp {amp:7.2f}  kx {kx:+.4f} ky {ky:+.4f}  crawl {crawl:.3f}  {kind}")
+        if math.isfinite(frate) and frate > 0:
+            print(f"       (if this tone is scan-independent, expected crawl here = frac(f/frame) = "
+                  f"{(f_hz/frate) % 1.0:.3f} or {1-((f_hz/frate) % 1.0):.3f})")
 
 
 # ----------------------------------------------------------------- loading
@@ -280,6 +345,8 @@ def main():
     ap.add_argument("--dwell-us", type=float, default=None, help="override pixel dwell [us]")
     ap.add_argument("--line-us", type=float, default=None, help="override line period [us]")
     ap.add_argument("--max-frames", type=int, default=1000, help="frames per channel to analyze")
+    ap.add_argument("--probe-hz", type=float, default=None,
+                    help="report amplitude/crawl at along-line freq f [Hz] (kx=f*dwell), any ky, per channel")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
@@ -301,6 +368,8 @@ def main():
             print(f"  mains {int(fm):>3} Hz = {cyc:.3f} cycles/frame{lock}")
     res = {c: analyze_channel(frames[c], dwell, line, frate) for c in range(a.nch)}
     report(res, a.nch)
+    if a.probe_hz and dwell:
+        probe_freq(res, frames, a.nch, a.probe_hz, dwell, frate)
 
 
 if __name__ == "__main__":
